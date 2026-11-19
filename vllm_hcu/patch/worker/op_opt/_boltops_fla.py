@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 from collections.abc import Callable
 from functools import partial
 
@@ -129,9 +130,25 @@ def make_boltops_gdn_resolver(name: str) -> Callable[[], Callable | None]:
                 f"optional {_MODULE}.{name} exists but is not callable"
             )
         target = f"{_MODULE}.{name} (audited BoltOPs {_AUDITED_VERSION})"
+        expected_positional = positional
+        expected_defaults = defaults
+        if (
+            name == "chunk_gated_delta_rule_fwd_h"
+            and "checkpoint_state" in inspect.signature(candidate).parameters
+        ):
+            extensions = (
+                "checkpoint_state",
+                "checkpoint_offsets",
+                "checkpoint_state_indices",
+            )
+            expected_positional = (*positional, *extensions)
+            expected_defaults = {**defaults, **dict.fromkeys(extensions)}
         try:
             require_exact_signature(
-                candidate, target, positional=positional, defaults=defaults,
+                candidate,
+                target,
+                positional=expected_positional,
+                defaults=expected_defaults,
             )
         except PatchCompatibilityError:
             if name != "chunk_fwd_o":
