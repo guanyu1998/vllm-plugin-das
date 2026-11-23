@@ -190,6 +190,7 @@ def test_platform_framework_inventory_is_explicit_and_dependency_ordered():
             "vllm.v1.core.sched.scheduler",
         ),
         ("platform.framework_opt.engine_core", "vllm.v1.engine.core"),
+        ("platform.framework_opt.prefill_delayer", "vllm.v1.engine.core"),
         (
             "platform.framework_opt.output_processor_ttft",
             "vllm.v1.engine.output_processor",
@@ -418,9 +419,9 @@ def test_apply_platform_patches_is_idempotent_narrow_and_reported():
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout.strip().splitlines()[-1])
     assert payload == {
-        "count": 70,
+        "count": 71,
         "replacements": 20,
-        "callbacks": 50,
+        "callbacks": 51,
         "failed": [],
         "builtins_same": True,
         "role": "Main",

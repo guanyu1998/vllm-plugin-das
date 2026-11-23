@@ -97,6 +97,8 @@ if TYPE_CHECKING:
     VLLM_HCU_QWEN4_EXP_HC_SP: bool = True
     VLLM_HCU_DP_INT8_ALLGATHER: bool = False
     VLLM_HCU_PREFILL_EP_IDLE: bool = False
+    VLLM_HCU_PREFILL_DELAYER: bool = False
+    VLLM_HCU_PREFILL_DELAYER_MAX_WAIT_MS: float = 500.0
     VLLM_HCU_MHC_FUSED_RMSNORM: bool = True
     VLLM_HCU_GLM5NEXT_KDA_STRIDED_INPUTS: bool = True
 
@@ -745,6 +747,14 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
         lambda: optional_custom_op_enabled(
             _environment_flag(os.environ.get("VLLM_HCU_PREFILL_EP_IDLE", "False"))
         ),
+
+    # CPU-only DP readiness agreement before admitting a new P-side prefill.
+    "VLLM_HCU_PREFILL_DELAYER":
+        lambda: optional_custom_op_enabled(
+            _environment_flag(os.environ.get("VLLM_HCU_PREFILL_DELAYER", "False"))
+        ),
+    "VLLM_HCU_PREFILL_DELAYER_MAX_WAIT_MS":
+        lambda: float(os.environ.get("VLLM_HCU_PREFILL_DELAYER_MAX_WAIT_MS", "500")),
 
     # Run Qwen4Exp hyper-connection layers sequence-parallel (attention
     # all-gather/reduce-scatter instead of all-reduce) when sequence-parallel

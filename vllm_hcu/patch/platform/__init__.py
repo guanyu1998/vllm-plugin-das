@@ -17,6 +17,7 @@ from .core_fix import register_platform_core_callbacks
 from .framework_opt import (
     patch_aiter_custom_all_reduce,
     patch_engine_core,
+    patch_prefill_delayer,
     patch_distributed_utils,
     patch_kv_cache_coordinator,
     patch_kv_connector_factory,
@@ -70,6 +71,7 @@ _ORDERED_FRAMEWORK_ADAPTERS = (
     patch_kv_cache_coordinator,
     patch_scheduler,
     patch_engine_core,
+    patch_prefill_delayer,
     patch_output_processor,
     patch_multiproc_executor,
     patch_outputs,

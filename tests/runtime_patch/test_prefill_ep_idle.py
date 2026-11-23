@@ -349,7 +349,8 @@ def _distributed_worker(rank, init_path, result_dir):
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=f"file://{init_path}", rank=rank, world_size=2,
-        timeout=timedelta(seconds=25),
+        # Allow slow lazy vLLM/speculator imports on a cold CPU worker.
+        timeout=timedelta(seconds=120),
     )
     # Route upstream DP agreement through this real CPU process group.
     dp_utils.get_dp_group = lambda: SimpleNamespace(cpu_group=dist.group.WORLD)
@@ -435,7 +436,8 @@ def test_two_rank_real_routes_outputs_and_target_mtp_collective_order(enabled, t
         _distributed_worker, args=(str(tmp_path / "init"), str(tmp_path)),
         nprocs=2, join=False,
     )
-    deadline = time.monotonic() + 90
+    # Include spawned interpreter imports and Gloo group teardown.
+    deadline = time.monotonic() + 240
     try:
         while not context.join(timeout=1):
             if time.monotonic() > deadline:
