@@ -32,13 +32,15 @@ from vllm_hcu.v1.glm53_pcp_mtp_sync import (
 )
 from vllm_hcu.patch.platform.core_fix.patch_vllm_config import is_glm53_pcp
 from vllm_hcu.deepseek_v4_runtime import is_deepseek_v4
+from vllm_hcu.v1.qwen4_pcp_config import is_qwen4_pcp
 
 
 def _uses_global_pcp_batch(vllm_config) -> bool:
-    """GLM5Next and DeepSeek V4 PCP bind the global batch per step."""
+    """Hybrid/stateful PCP adapters bind the global batch per step."""
     parallel_config = getattr(vllm_config, "parallel_config", None)
     pcp_size = int(getattr(parallel_config, "prefill_context_parallel_size", 1))
-    return is_glm53_pcp(vllm_config) or (pcp_size > 1 and is_deepseek_v4(vllm_config))
+    return (is_glm53_pcp(vllm_config) or is_qwen4_pcp(vllm_config)
+            or (pcp_size > 1 and is_deepseek_v4(vllm_config)))
 from vllm_hcu.platforms import envs as henvs
 
 logger = init_logger(__name__)
@@ -347,7 +349,11 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
         maybe_log_runtime_layer_shard_plan(self.vllm_config)
         from vllm_hcu.v1.kv_cache import use_hcu_flash_kv_cache_allocator
 
-        if is_glm53_pcp(self.vllm_config):
+        if is_qwen4_pcp(self.vllm_config):
+            from vllm_hcu.v1.qwen4_pcp import install_qwen4_pcp
+
+            install_qwen4_pcp(self)
+        elif is_glm53_pcp(self.vllm_config):
             from vllm_hcu.v1.glm53_pcp import install_glm53_pcp
 
             # Install before upstream discovers backends and checks PCP support.
@@ -528,12 +534,18 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
             input_batch.num_computed_tokens_cpu = None
             self._hsl_batch = input_batch
         phase_batch = input_batch
-        if self.pcp_manager is not None and is_deepseek_v4(self.vllm_config):
+        if self.pcp_manager is not None and (
+            is_deepseek_v4(self.vllm_config) or is_qwen4_pcp(self.vllm_config)
+        ):
             # Empty PCP shards must choose the same DeepEP collective as
             # ranks owning a real prefill, including one-token prompts.
             phase_batch = self.pcp_manager._global_batch
         set_deepep_auto_request_phase(phase_batch.is_prefilling_np)
-        if _uses_global_pcp_batch(self.vllm_config):
+        if is_qwen4_pcp(self.vllm_config):
+            from vllm_hcu.v1.qwen4_pcp import bind_qwen4_pcp_batch
+
+            bind_qwen4_pcp_batch(self.pcp_manager, input_batch)
+        elif _uses_global_pcp_batch(self.vllm_config):
             from vllm_hcu.v1.glm53_pcp import bind_glm53_pcp_batch
 
             bind_glm53_pcp_batch(self.pcp_manager, input_batch)
@@ -543,7 +555,11 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
     def execute_model(self, *args, **kwargs):
         scope = nullcontext()
         dummy_scope = nullcontext()
-        if _uses_global_pcp_batch(self.vllm_config):
+        if is_qwen4_pcp(self.vllm_config):
+            from vllm_hcu.v1.qwen4_pcp import qwen4_pcp_step_scope
+
+            scope = qwen4_pcp_step_scope()
+        elif _uses_global_pcp_batch(self.vllm_config):
             from vllm_hcu.v1.glm53_pcp import glm53_pcp_step_scope
 
             scope = glm53_pcp_step_scope()

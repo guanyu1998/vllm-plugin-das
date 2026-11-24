@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Admission for Qwen4's token-parallel prefill and replicated cache layout."""
+
+from __future__ import annotations
+
+
+def is_qwen4_pcp(config) -> bool:
+    model = getattr(config, "model_config", None)
+    parallel = getattr(config, "parallel_config", None)
+    return getattr(model, "architectures", None) in (
+        ["Qwen4ExpForConditionalGeneration"], ["Qwen4ExpForCausalLM"],
+    ) and getattr(parallel, "prefill_context_parallel_size", 1) > 1
+
+
+def qwen4_gdn_head_size(config) -> int:
+    if not is_qwen4_pcp(config):
+        return 1
+    options = getattr(config, "additional_config", None) or {}
+    mode = options.get("qwen4_pcp_gdn_mode", "head")
+    if mode not in ("replicated", "head"):
+        raise ValueError("qwen4_pcp_gdn_mode must be 'replicated' or 'head'")
+    return config.parallel_config.prefill_context_parallel_size if mode == "head" else 1
+
+
+def qwen4_qsa_mode(config) -> str:
+    options = getattr(config, "additional_config", None) or {}
+    mode = options.get("qwen4_pcp_qsa_mode", "local")
+    if mode not in ("local", "replicated"):
+        raise ValueError("qwen4_pcp_qsa_mode must be 'local' or 'replicated'")
+    return mode
+
+
+def validate_qwen4_pcp(config) -> None:
+    parallel = config.parallel_config
+    model = config.model_config
+    if not config.use_v2_model_runner:
+        raise ValueError("Qwen4 PCP requires Model Runner V2")
+    if not model.enforce_eager:
+        raise ValueError("Qwen4 PCP requires --enforce-eager")
+    if parallel.tensor_parallel_size != 1:
+        raise ValueError("Qwen4 PCP currently requires TP1; use PCP for prefill")
+    if parallel.pipeline_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+        raise ValueError("Qwen4 PCP requires PP1 and DCP1")
+    if not parallel.enable_expert_parallel:
+        raise ValueError("Qwen4 PCP requires expert parallelism")
+    if model.is_multimodal_model and not getattr(model.multimodal_config, "language_model_only", False):
+        raise ValueError("Qwen4 PCP requires --language-model-only")
+    if getattr(model.hf_text_config, "indexer_n_heads", None) is None:
+        raise ValueError("Qwen4 PCP requires the QSA indexer")
+    head_size = qwen4_gdn_head_size(config)
+    qsa_mode = qwen4_qsa_mode(config)
+    if any(getattr(model.hf_text_config, name) % head_size for name in (
+        "linear_num_key_heads", "linear_num_value_heads",
+    )):
+        raise ValueError("Qwen4 GDN key/value heads must be divisible by PCP")
+    if config.speculative_config is not None:
+        raise ValueError("Qwen4 PCP speculative decoding is not yet supported")
+    if config.lora_config is not None or getattr(parallel, "enable_eplb", False):
+        raise ValueError("Qwen4 PCP does not support LoRA or EPLB")
+    if config.kv_transfer_config is not None:
+        raise ValueError("Qwen4 PCP KV transfer is not yet supported")
+    # Serialize the effective policies before hashing/worker transport, including
+    # defaults. Do not mutate a sidecar mapping shared with another config.
+    options = dict(getattr(config, "additional_config", None) or {})
+    options["qwen4_pcp_gdn_mode"] = "head" if head_size > 1 else "replicated"
+    options["qwen4_pcp_qsa_mode"] = qsa_mode
+    config.additional_config = options

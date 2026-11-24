@@ -178,6 +178,10 @@ def test_platform_framework_inventory_is_explicit_and_dependency_ordered():
             "vllm.v1.core.kv_cache_coordinator",
         ),
         (
+            "platform.framework_opt.qwen4_pcp_hybrid_cache",
+            "vllm.v1.core.kv_cache_coordinator",
+        ),
+        (
             "platform.framework_opt.glm53.kda_cp_state",
             "vllm.models.glm5next.nvidia.model",
         ),
@@ -419,9 +423,9 @@ def test_apply_platform_patches_is_idempotent_narrow_and_reported():
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout.strip().splitlines()[-1])
     assert payload == {
-        "count": 71,
+        "count": 72,
         "replacements": 20,
-        "callbacks": 51,
+        "callbacks": 52,
         "failed": [],
         "builtins_same": True,
         "role": "Main",

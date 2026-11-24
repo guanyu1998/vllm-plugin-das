@@ -34,6 +34,7 @@ from torch import nn
 from vllm.distributed import (
     get_dp_group,
     get_etp_group,
+    get_pcp_group,
     get_tp_group,
 )
 from vllm.forward_context import get_forward_context
@@ -466,8 +467,14 @@ def _make_storage_class(module: ModuleType, quant_config):
                 )
             except (AssertionError, AttributeError, RuntimeError):
                 pass
+            from vllm_hcu.v1.qwen4_pcp_config import is_qwen4_pcp
+
+            self._qwen4_pcp_vocab = is_qwen4_pcp(vllm_config)
             try:
-                kwargs.setdefault("parallel_group", get_etp_group())
+                kwargs.setdefault(
+                    "parallel_group",
+                    get_pcp_group() if self._qwen4_pcp_vocab else get_etp_group(),
+                )
             except AssertionError:
                 # CPU-only unit tests may construct the storage class before
                 # distributed groups are initialized. Model workers always
@@ -544,7 +551,12 @@ def _make_storage_class(module: ModuleType, quant_config):
                     "ETP size must be divisible by TP size, but got "
                     f"ETP={self.tp_size} and TP={tp_size}"
                 )
-            self.etp_data_parallel_size = self.tp_size // tp_size
+            # PCP's ordered PLE adapter supplies the same complete request on
+            # every rank. Shard the table over PCP and reduce lookup results;
+            # there are no distinct DP token slots to gather in this group.
+            self.etp_data_parallel_size = (
+                1 if self._qwen4_pcp_vocab else self.tp_size // tp_size
+            )
             logger.info_once(
                 "Qwen4Exp PLE embedding parallelism: ETP=%d, TP=%d, "
                 "embedding DP=%d",

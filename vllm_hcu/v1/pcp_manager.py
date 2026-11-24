@@ -23,6 +23,7 @@ from vllm_hcu.patch.platform.core_fix.patch_vllm_config import (
     _validate_hcu_pcp_scope,
     is_glm53_pcp,
 )
+from vllm_hcu.v1.qwen4_pcp_config import is_qwen4_pcp
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,9 @@ class HcuPCPManager:
         vllm_config: object,
         supports_mm_inputs: bool,
     ) -> None:
-        if supports_mm_inputs and not is_glm53_pcp(vllm_config):
+        if supports_mm_inputs and not (
+            is_glm53_pcp(vllm_config) or is_qwen4_pcp(vllm_config)
+        ):
             raise ValueError("HCU PCP does not support multimodal inputs.")
         _validate_hcu_pcp_scope(vllm_config)
 
@@ -118,6 +121,7 @@ class HcuPCPManager:
             self._dcp_group = dcp_group
             self.dcp_rank = 0
         self._use_mla = bool(vllm_config.model_config.use_mla)
+        self._qwen4_pcp = is_qwen4_pcp(vllm_config)
 
         self._req_states = req_states
         self._block_tables = block_tables
@@ -1021,6 +1025,9 @@ class HcuPCPManager:
 
     def build_plan(self) -> PCPPlan | None:
         """Build the GQA attention plan for a sharded PCP+DCP prefill."""
+
+        if getattr(self, "_qwen4_pcp", False):
+            return None
 
         global_batch = self._global_batch
         restore_idx_np = self._hidden_restore_idx_np

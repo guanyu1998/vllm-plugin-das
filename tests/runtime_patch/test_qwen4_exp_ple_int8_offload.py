@@ -124,6 +124,27 @@ def test_ple_storage_shards_over_etp_group(monkeypatch):
     assert embedding.etp_data_parallel_size == 4
 
 
+def test_pcp_ple_shards_vocab_and_keeps_complete_input(monkeypatch):
+    group = SimpleNamespace(world_size=4, rank_in_group=2)
+    monkeypatch.setattr(patch, "get_pcp_group", lambda: group)
+    monkeypatch.setattr(patch, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architectures=["Qwen4ExpForCausalLM"]),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=4,
+                                        data_parallel_rank=0),
+        engram_config=SimpleNamespace(embedding_across_dp=True, cpu_offload=False),
+        quant_config=None,
+    )
+    with set_current_vllm_config(cfg):
+        embedding = _storage_class(None)(prefix="model.ple.ngram_embedding")
+    assert embedding.parallel_group is group
+    assert embedding.tp_size == 4
+    assert embedding.etp_data_parallel_size == 1
+    assert embedding._get_dp_gather_slot(17) == (17, 0)
+    ids = torch.tensor([[1, 2], [3, 4]])
+    assert embedding._gather_dp_ids(ids, 2) is ids
+
+
 def test_ple_storage_gathers_uneven_dp_tokens_and_returns_local_rows(monkeypatch):
     calls = []
     gathered = torch.tensor(
