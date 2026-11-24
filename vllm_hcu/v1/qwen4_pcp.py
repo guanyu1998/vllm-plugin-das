@@ -22,7 +22,7 @@ from vllm_hcu.model_executor.layers.attention.pcp import (
     logical_pcp_metadata_scope, replicated_mtp_batch_scope,
 )
 
-logger = init_logger(__name__)
+logger = init_logger("vllm.hcu.qwen4.pcp")
 
 
 @dataclass
@@ -284,5 +284,13 @@ def install_qwen4_pcp(runner):
                     _install_backend(child)
     if not all(counts[:2]):
         raise RuntimeError(f"Qwen4 PCP expected GDN and QSA layers, got {counts}")
+    # Draft execution already receives a replicated, request-ordered batch.
+    # Mark its side caches as full-cache PCP backends, without installing the
+    # target's query localization or gathering its already-global HC residual.
+    draft = getattr(getattr(runner, "speculator", None), "model", None)
+    if draft is not None:
+        for layer in draft.modules():
+            if isinstance(layer, (QSAKeyStateCache, QSACompressedKeyCache)):
+                _install_backend(layer)
     logger.info("Qwen4 PCP: %d ordered GDN, %d QSA (%s queries), %d ordered PLE; HC/MoE token sharded",
                 counts[0], counts[1], qsa_mode, counts[2])

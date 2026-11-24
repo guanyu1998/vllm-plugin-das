@@ -384,6 +384,9 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
         self._init_host_seq_lens()
         if not is_profiling:
             install_glm53_pcp_mtp_sync(self)
+            from vllm_hcu.v1.qwen4_pcp_mtp import install_qwen4_pcp_mtp
+
+            install_qwen4_pcp_mtp(self)
         if is_step5_config(self.vllm_config) and getattr(self, "ubatch_runner", None) is not None:
             from vllm_hcu.v1.hcu_dbo import install_runner
 
@@ -512,9 +515,12 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
 
     def sample(self, hidden_states, input_batch, grammar_output):
         out = super().sample(hidden_states, input_batch, grammar_output)
-        # Commit identical PCP decisions before post_update() and KDA state
+        # Commit identical PCP decisions before post_update() and recurrent state
         # advancement. The manager can be hidden by sample_tokens() here.
         out = sync_glm53_pcp_sampler_output(self, out)
+        from vllm_hcu.v1.qwen4_pcp_mtp import sync_qwen4_pcp_sampler_output
+
+        out = sync_qwen4_pcp_sampler_output(self, out)
         if self._hsl_enabled and input_batch is self._hsl_batch:
             self._hsl_batch = None
             self._hsl_record(input_batch, out[2])
@@ -746,10 +752,10 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
         )
         if (
             use_replicated_mtp_batch
-            and is_deepseek_v4(self.vllm_config)
+            and (is_deepseek_v4(self.vllm_config) or is_qwen4_pcp(self.vllm_config))
             and execute_model_state.hidden_states is not None
         ):
-            # Native V4 MTP reads the pre-hc residual through the model getter,
+            # Native V4/Qwen4 MTP reads the pre-hc residual through the model getter,
             # independently of the post-hc hidden states restored below. Only
             # this step's local prefix is valid; gather/reorder it before the
             # upstream sampler slices the persistent buffer at global width.

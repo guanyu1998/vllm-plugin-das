@@ -9,6 +9,7 @@ def is_qwen4_pcp(config) -> bool:
     parallel = getattr(config, "parallel_config", None)
     return getattr(model, "architectures", None) in (
         ["Qwen4ExpForConditionalGeneration"], ["Qwen4ExpForCausalLM"],
+        ["Qwen4ExpMTP"],
     ) and getattr(parallel, "prefill_context_parallel_size", 1) > 1
 
 
@@ -53,12 +54,17 @@ def validate_qwen4_pcp(config) -> None:
         "linear_num_key_heads", "linear_num_value_heads",
     )):
         raise ValueError("Qwen4 GDN key/value heads must be divisible by PCP")
-    if config.speculative_config is not None:
-        raise ValueError("Qwen4 PCP speculative decoding is not yet supported")
+    spec = config.speculative_config
+    if spec is not None:
+        if spec.method != "mtp" or spec.draft_sample_method != "greedy":
+            raise ValueError("Qwen4 PCP supports MTP with greedy draft sampling")
+        if getattr(spec, "enable_adaptive_verification", False):
+            raise ValueError("Qwen4 PCP MTP requires fixed verification")
     if config.lora_config is not None or getattr(parallel, "enable_eplb", False):
         raise ValueError("Qwen4 PCP does not support LoRA or EPLB")
     if config.kv_transfer_config is not None:
-        raise ValueError("Qwen4 PCP KV transfer is not yet supported")
+        if config.kv_transfer_config.kv_connector != "MooncakeConnector":
+            raise ValueError("Qwen4 PCP KV transfer requires MooncakeConnector")
     # Serialize the effective policies before hashing/worker transport, including
     # defaults. Do not mutate a sidecar mapping shared with another config.
     options = dict(getattr(config, "additional_config", None) or {})

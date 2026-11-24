@@ -34,12 +34,34 @@ def _native_method(relative_path, class_name, method_name, namespace):
     return namespace[method_name]
 
 
-def _native_target():
+def _native_target(architecture="DeepseekV4ForCausalLM"):
     namespace = {
         "torch": torch,
         "islice": islice,
         "get_pp_group": lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     }
+    if architecture == "Qwen4ExpForCausalLM":
+        forward = _native_method("models/qwen4_exp/amd/model.py",
+                                 "Qwen4ExpModel", "forward", namespace)
+        getter = _native_method("models/qwen4_exp/amd/model.py",
+                                architecture, "get_mtp_target_hidden_states", namespace)
+
+        class Layer:
+            def __call__(self, *, hidden_states, positions, **kwargs):
+                return hidden_states + positions[:, None], None, None
+
+        model = SimpleNamespace(
+            embed_input_ids=lambda ids: torch.stack((ids.float(), ids.float() * 10), -1),
+            config=SimpleNamespace(hc_count=2), layers=[Layer()], start_layer=0, end_layer=1,
+            _mtp_hidden_buffer=torch.full((128, 4), -999.0),
+            hyper_connection_mixer=SimpleNamespace(combine_and_mix=lambda h, *args: (
+                h, h.reshape(-1, 2, 2).sum(1) + 1000, None)),
+        )
+        model.forward = MethodType(forward, model)
+        target = SimpleNamespace(model=model, compute_logits=lambda *args: None)
+        target.get_mtp_target_hidden_states = MethodType(getter, target)
+        return target
+
     forward = _native_method("models/deepseek_v4/amd/model.py",
                              "DeepseekV4Model", "forward", namespace)
     getter = _native_method("models/deepseek_v4/amd/model.py",
@@ -82,15 +104,16 @@ def _native_sampler():
 
 @pytest.mark.parametrize("pcp_size", [2, 4, 8])
 @pytest.mark.parametrize("layout", ["prefill", "mixed", "short", "decode"])
+@pytest.mark.parametrize("architecture", ["DeepseekV4ForCausalLM", "Qwen4ExpForCausalLM"])
 def test_native_mtp_propose_receives_global_pre_hc_residual(
-    pcp_runner_module, monkeypatch, pcp_size, layout,
+    pcp_runner_module, monkeypatch, pcp_size, layout, architecture,
 ):
     module, _ = pcp_runner_module
     monkeypatch.setattr(module.GPUModelRunner, "sample_tokens", _native_sampler())
     monkeypatch.setattr(module, "build_slot_mappings_by_layer", lambda *args: {})
     managers, groups = _make_managers(pcp_size)
-    models = [_native_target() for _ in managers]
-    reference = _native_target()
+    models = [_native_target(architecture) for _ in managers]
+    reference = _native_target(architecture)
     State = namedtuple("State", (
         "input_batch attn_metadata slot_mappings_by_layer hidden_states "
         "aux_hidden_states dp_sync finished_req_ids ec_connector_output "
@@ -132,7 +155,7 @@ def test_native_mtp_propose_receives_global_pre_hc_residual(
             monkeypatch.setattr(group, "all_gather", gather)
             monkeypatch.setattr(manager, "prepare_global_attn", lambda: ((), None))
             config = _config(pcp_size)
-            config.model_config = SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
+            config.model_config = SimpleNamespace(architectures=[architecture])
             runner = module.HcuGPUModelRunnerV2(config, "cpu")
             runner.model = model
             runner.pcp_manager = manager

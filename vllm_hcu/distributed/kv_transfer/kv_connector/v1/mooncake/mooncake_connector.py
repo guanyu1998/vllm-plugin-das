@@ -12,7 +12,7 @@ from collections import defaultdict
 from collections.abc import Callable, Coroutine
 from concurrent.futures import Future as CFuture
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
@@ -203,6 +203,7 @@ class HCURegisterWorkerPayload(RegisterWorkerPayload):
 
     pcp_size: int = 1
     enable_dsa_cache_layer_split: bool = False
+    qwen4_gdn_head_sharded: bool = False
 
 
 @dataclass
@@ -212,6 +213,7 @@ class HCUEngineEntry:
     worker_addr: dict[int, dict[int, str]]
     pcp_size: int = 1
     enable_dsa_cache_layer_split: bool = False
+    qwen4_gdn_head_sharded: bool = False
 
 
 def _validate_bootstrap_worker_topology(
@@ -308,6 +310,7 @@ class HCUMooncakeBootstrapServer(MooncakeBootstrapServer):
                 enable_dsa_cache_layer_split=(
                     payload.enable_dsa_cache_layer_split
                 ),
+                qwen4_gdn_head_sharded=payload.qwen4_gdn_head_sharded,
             )
 
         dp_entry = self.workers[payload.dp_rank]
@@ -323,6 +326,7 @@ class HCUMooncakeBootstrapServer(MooncakeBootstrapServer):
             dp_entry.pcp_size != payload.pcp_size
             or dp_entry.enable_dsa_cache_layer_split
             != payload.enable_dsa_cache_layer_split
+            or dp_entry.qwen4_gdn_head_sharded != payload.qwen4_gdn_head_sharded
         ):
             raise HTTPException(
                 status_code=400,
@@ -854,6 +858,11 @@ class MooncakeXferMetadata(
     registered_layer_indices: list[int] = msgspec.field(default_factory=list)
     registered_group_indices: list[int] = msgspec.field(default_factory=list)
     num_blocks_per_layer: list[int] = msgspec.field(default_factory=list)
+    qwen4_gdn_head_size: int = 1
+    qwen4_gdn_head_rank: int = 0
+    qwen4_gdn_layouts: dict[str, tuple[list[int], int, list[int], int]] = msgspec.field(
+        default_factory=dict
+    )
 
 
 class MooncakeXferResponseStatus(IntEnum):
@@ -1447,6 +1456,7 @@ class MooncakeConnectorWorker:
         )
 
         self._remote_agents: dict[EngineId, dict[int, dict[int, str]]] = {}
+        self._remote_qwen4_head_sharded: dict[EngineId, bool] = {}
         self._pending_bootstrap_queries: dict[str, asyncio.Event] = {}
         self.side_channel_port: int = 0  # we will bind it in register_kv_caches()
         self.engine_id: EngineId = engine_id
@@ -1485,6 +1495,16 @@ class MooncakeConnectorWorker:
         if self.pcp_size > 1:
             self.pcp_rank = int(get_pcp_group().rank_in_group)
         self.bootstrap_tp_rank = self.tp_rank * self.pcp_size + self.pcp_rank
+        from vllm_hcu.v1.qwen4_pcp_config import qwen4_gdn_head_size
+
+        self._qwen4_gdn_head_size = qwen4_gdn_head_size(vllm_config)
+        self._qwen4_gdn_layouts: dict[str, tuple[list[int], int, list[int], int]] = {}
+        if self._qwen4_gdn_head_size > 1:
+            init_logger("vllm.hcu.qwen4.pcp").info(
+                "Qwen4 Mooncake: direct GDN head transfer from PCP rank %d/%d; "
+                "QSA/PLE replicas sent by rank0",
+                self.pcp_rank, self._qwen4_gdn_head_size,
+            )
 
         self.dsa_layer_split_enabled = False
         self._dsa_total_layers = 0
@@ -1516,6 +1536,7 @@ class MooncakeConnectorWorker:
             self.pcp_size > 1
             and self.is_kv_producer
             and not self.dsa_layer_split_enabled
+            and self._qwen4_gdn_head_size == 1
             and self.pcp_rank != 0
         )
 
@@ -1691,6 +1712,7 @@ class MooncakeConnectorWorker:
             addr=worker_addr,
             pcp_size=self.pcp_size,
             enable_dsa_cache_layer_split=self.dsa_layer_split_enabled,
+            qwen4_gdn_head_sharded=self._qwen4_gdn_head_size > 1,
         )
         while True:
             try:
@@ -1853,6 +1875,13 @@ class MooncakeConnectorWorker:
         )
         if align_err is not None:
             await reject_metadata(align_err)
+            return
+        try:
+            local_regions, remote_regions = self._qwen4_head_transfer_regions(
+                meta, local_regions, remote_regions
+            )
+        except ValueError as exc:
+            await reject_metadata(str(exc))
             return
         validation_err = _validate_asymmetric_region_lengths(
             local_regions=local_regions,
@@ -2342,6 +2371,7 @@ class MooncakeConnectorWorker:
         self.registered_layer_indices = []
         self.registered_group_indices = []
         self.num_blocks_per_layer = []
+        self._qwen4_gdn_layouts = {}
 
         for layer_name, cache in kv_caches.items():
             layer_index = extract_layer_index(layer_name)
@@ -2430,6 +2460,14 @@ class MooncakeConnectorWorker:
                 # page is therefore one region whose payload is the packed state
                 # content (stride(0) may exceed it when page_size_padded is set).
                 kv_block_len = layer_spec.state_content_size_bytes
+                if (_uses_qwen4_exp_qsa(getattr(self, "model_config", None))
+                        and not layer_spec.tp_replicated):
+                    if len(layer_spec.shapes) != 2:
+                        raise ValueError("Qwen4 PD expects conv and recurrent GDN states")
+                    self._qwen4_gdn_layouts[layer_name] = (
+                        list(layer_spec.shapes[0]), layer_spec.dtypes[0].itemsize,
+                        list(layer_spec.shapes[1]), layer_spec.dtypes[1].itemsize,
+                    )
                 page_view_len = cache[0].numel() * cache.element_size()
                 if page_view_len < kv_block_len:
                     raise ValueError(
@@ -2729,6 +2767,11 @@ class MooncakeConnectorWorker:
             registered_layer_indices=self.registered_layer_indices,
             registered_group_indices=self.registered_group_indices,
             num_blocks_per_layer=self.num_blocks_per_layer,
+            qwen4_gdn_head_size=getattr(self, "_qwen4_gdn_head_size", 1),
+            qwen4_gdn_head_rank=(
+                self.pcp_rank if getattr(self, "_qwen4_gdn_head_size", 1) > 1 else 0
+            ),
+            qwen4_gdn_layouts=getattr(self, "_qwen4_gdn_layouts", {}),
         )
 
         encoded_data = self._encoder.encode(metadata)
@@ -2885,20 +2928,26 @@ class MooncakeConnectorWorker:
                     remote_layer_split = bool(
                         dp_entry.get("enable_dsa_cache_layer_split", False)
                     )
+                    remote_head_sharded = bool(
+                        dp_entry.get("qwen4_gdn_head_sharded", False)
+                    )
                     num_virtual = len(worker_addr)
                     _validate_bootstrap_worker_topology(
                         worker_addr,
                         remote_pcp_size,
-                        remote_layer_split,
+                        remote_layer_split or remote_head_sharded,
                     )
                     self._remote_agents[remote_engine_id] = worker_addr
+                    if not hasattr(self, "_remote_qwen4_head_sharded"):
+                        self._remote_qwen4_head_sharded = {}
+                    self._remote_qwen4_head_sharded[remote_engine_id] = remote_head_sharded
                     self._remote_pcp_info[remote_engine_id] = (
                         remote_pcp_size,
                         remote_layer_split,
                     )
                     self._tp_size[remote_engine_id] = (
                         num_virtual // remote_pcp_size
-                        if remote_layer_split
+                        if remote_layer_split or remote_head_sharded
                         else num_virtual
                     )
         except Exception as e:
@@ -2924,7 +2973,9 @@ class MooncakeConnectorWorker:
             remote_engine_id, (1, False)
         )
         if remote_pcp_size > 1:
-            if not remote_layer_split:
+            if not (remote_layer_split or getattr(
+                self, "_remote_qwen4_head_sharded", {}
+            ).get(remote_engine_id, False)):
                 virtual_ranks = [
                     tp_rank * remote_pcp_size for tp_rank in remote_tp_ranks
                 ]
@@ -3078,6 +3129,46 @@ class MooncakeConnectorWorker:
 
     def _producer_cache_is_replicated(self) -> bool:
         return self.transfer_topo.local_replicates_kv_cache
+
+    def _qwen4_head_transfer_regions(self, meta, local_regions, remote_regions):
+        """Expand packed GDN pages into disjoint head-owned byte ranges."""
+        from math import prod
+        from vllm_hcu.v1.qwen4_pcp_pd import gdn_transfer_segments
+
+        source_size = getattr(self, "_qwen4_gdn_head_size", 1)
+        if source_size == 1 and meta.qwen4_gdn_head_size == 1:
+            return local_regions, remote_regions
+        if self.tp_size != 1 or meta.remote_tp_size != 1:
+            raise ValueError("Qwen4 PCP GDN transfer requires TP1 on P and D")
+        source_rank = self.pcp_rank if source_size > 1 else 0
+        source_layouts = getattr(self, "_qwen4_gdn_layouts", {})
+        config = self.model_config.hf_text_config
+        keys = config.linear_num_key_heads * config.linear_key_head_dim
+        values = config.linear_num_value_heads * config.linear_value_head_dim
+        sources, destinations = [], []
+        for local, remote in zip(local_regions, remote_regions):
+            source = source_layouts.get(local.layer_name)
+            destination = meta.qwen4_gdn_layouts.get(remote.layer_name)
+            if source is None and destination is None:
+                if source_rank == 0:
+                    sources.append(local)
+                    destinations.append(remote)
+                continue
+            if source is None or destination is None:
+                raise ValueError("Qwen4 PCP GDN transfer requires P/D state layouts")
+            for layout, region in ((source, local), (destination, remote)):
+                if prod(layout[0]) * layout[1] + prod(layout[2]) * layout[3] != region.kv_block_len:
+                    raise ValueError("Qwen4 GDN layout does not match registered page content")
+            segments = gdn_transfer_segments(
+                source, destination, source_size, source_rank,
+                meta.qwen4_gdn_head_size, meta.qwen4_gdn_head_rank, keys, values,
+            )
+            for source_offset, destination_offset, length in segments:
+                sources.append(replace(local, base_addr=local.base_addr + source_offset,
+                                       kv_block_len=length))
+                destinations.append(replace(remote, base_addr=remote.base_addr + destination_offset,
+                                            kv_block_len=length))
+        return sources, destinations
 
     def _get_transfer_regions(
         self,

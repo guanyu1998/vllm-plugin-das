@@ -61,6 +61,7 @@ def _worker(
     worker.tp_size = tp_size
     worker.finished_recving_reqs = set()
     worker._kv_load_error = None
+    worker._abandoned_pull_reqs = {}
     # object.__new__ skips MooncakeConnectorWorker.__init__.
     worker.dsa_layer_split_enabled = False
     worker._remote_pcp_info = {}
@@ -113,6 +114,9 @@ def test_target_metadata_schema_and_round_trip(mooncake):
         "registered_layer_indices",
         "registered_group_indices",
         "num_blocks_per_layer",
+        "qwen4_gdn_head_size",
+        "qwen4_gdn_head_rank",
+        "qwen4_gdn_layouts",
     )
     metadata = _metadata(
         mooncake,
