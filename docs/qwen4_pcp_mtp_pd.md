@@ -3,6 +3,9 @@
 所有适配位于插件。适用于 Qwen4Exp 的 GDN + QSA 文本模型；检查点名称可以
 仍是 `Qwen3.8-Flash-Next`，以模型架构为准。
 
+长上下文断点续算和前缀缓存所需的修复也在插件中，见
+[Mamba/GDN 断点缓存适配](mamba_checkpoint_cache.md)。无需修改 vLLM 源码。
+
 ## 启用条件
 
 - Model Runner V2、eager、TP1、PP1、DCP1、expert parallel、language model only。
@@ -73,13 +76,20 @@ cd /jsyadmin/guanyu/_site_v0281/vllm-plugin-das
 `/jsyadmin/guanyu/qwen3_8-next-flash-PD/qwen4-pcp/mtp_pd`；运行条件和精度结果见
 该目录的 `REPORT.md`。
 
-本轮实测：P 为 TP1/DP1/PCP4/EP4，D 为 TP1/DP4/PCP1/EP4，均启用
+PCP4 阶段实测：P 为 TP1/DP1/PCP4/EP4，D 为 TP1/DP4/PCP1/EP4，均启用
 MTP3 和 eager。用户原始 `test.sh acc` 的 HumanEval 全量为 **98.17%（161/164）**，
 164 条均完成且 evaluator 请求错误为 0；独立 PCP4/MTP 的前 32 条为 100%。
 60,003 / 128,003 / 250,003 token 检索在独立与 PD 两条路径上各为 6/6；
 三种长度的固定答案连续生成与 D 本地 prefill 对照均逐 token 一致。
-相关 CPU 回归 472 项通过。其他 PCP 宽度仅做了 CPU 映射验证。
+该阶段相关 CPU 回归 472 项通过；PCP8 仅做了 CPU 映射验证。
 
 稳定性记录：P 端累计 688 次成功 transfer、0 failed transfer、0 failed recv；
 另有 4 条 expired KV owner 记录和一次 proxy 后端读取异常，原始日志与适用边界
 均保存在上述实验报告中，未将其描述为全程零异常。
+
+后续 PCP2 / MTP3 验证使用 vLLM HEAD 的干净源码快照，断点续算和前缀缓存
+修复全部由插件安装。P 为 TP1/DP1/PCP2/EP2，D 为 TP1/DP2/PCP1/EP2。
+独立路径的原始 `test.sh acc` 全量 HumanEval 为 **98.78%（162/164）**，
+164 条均完成、request error 为 0；60,003 / 128,003 / 250,003 token 检索及
+缓存并发复用在独立和 PD 两条路径上各为 6/6。源码校验、回归、原始结果及
+启动记录见 `/jsyadmin/guanyu/qwen3_8-next-flash-PD/qwen4-pcp/plugin_only/REPORT.md`。

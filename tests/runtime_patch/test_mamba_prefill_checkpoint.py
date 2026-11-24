@@ -7,6 +7,8 @@ import torch
 
 from vllm_hcu.model_executor.layers import mamba_prefill_checkpoint as checkpoints
 
+pytest_plugins = ("tests.fixtures.mamba_checkpoint",)
+
 
 def test_checkpoint_positions_follow_deployed_cache_rules():
     offsets, columns = checkpoints.checkpoint_positions(
@@ -316,7 +318,9 @@ def test_conv_checkpoint_has_correct_history_and_preserves_other_slots(mapped, t
     assert (state[2, :, window:] == -7).all()
 
 
-def test_scheduler_keeps_budget_limit_but_allows_last_forward():
+def test_scheduler_keeps_budget_limit_but_allows_last_forward(
+    mamba_checkpoint_contract,
+):
     from vllm.v1.core.sched.scheduler import Scheduler
 
     scheduler = SimpleNamespace(
@@ -339,7 +343,9 @@ def test_scheduler_keeps_budget_limit_but_allows_last_forward():
 
 
 @pytest.mark.parametrize("use_eagle", [False, True])
-def test_cache_manager_reserves_and_reuses_checkpoint_for_both_groups(use_eagle):
+def test_cache_manager_reserves_and_reuses_checkpoint_for_both_groups(
+    use_eagle, mamba_checkpoint_contract,
+):
     from vllm.sampling_params import SamplingParams
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_manager import KVCacheManager
