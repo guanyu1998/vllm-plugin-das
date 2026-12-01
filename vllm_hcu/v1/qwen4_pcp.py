@@ -121,6 +121,12 @@ def _gdn_forward(self, hidden_states):
     batch = _BATCH.get()
     if batch is None:
         return self._qwen4_pcp_forward(hidden_states)
+    if getattr(self, "_qwen4_pcp_prefix_scan", False):
+        from vllm_hcu.model_executor.layers.qwen4_gdn_prefix_scan import try_forward
+
+        output = try_forward(self, hidden_states, batch)
+        if output is not None:
+            return output
     full_hidden = batch.gather(hidden_states)
     output = self._qwen4_pcp_forward(full_hidden)
     if getattr(self, "_qwen4_pcp_head_sharded", False):
@@ -231,9 +237,10 @@ def install_qwen4_pcp(runner):
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
     from vllm.models.qwen4_exp.common.qsa_cache import QSAKeyStateCache, QSACompressedKeyCache
-    from vllm_hcu.v1.qwen4_pcp_config import qwen4_gdn_head_size, qwen4_qsa_mode
+    from vllm_hcu.v1.qwen4_pcp_config import qwen4_gdn_head_size, qwen4_gdn_mode, qwen4_qsa_mode
 
     head_size = qwen4_gdn_head_size(runner.vllm_config)
+    gdn_mode = qwen4_gdn_mode(runner.vllm_config)
     qsa_mode = qwen4_qsa_mode(runner.vllm_config)
     if head_size > 1:
         from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM
@@ -261,6 +268,7 @@ def install_qwen4_pcp(runner):
     counts = [0, 0, 0]
     for layer in runner.model.modules():
         if isinstance(layer, QwenGatedDeltaNetAttention):
+            layer._qwen4_pcp_prefix_scan = gdn_mode == "prefix_scan"
             _install_backend(layer)
             _wrap(layer, "forward", _gdn_forward)
             counts[0] += 1
@@ -292,5 +300,5 @@ def install_qwen4_pcp(runner):
         for layer in draft.modules():
             if isinstance(layer, (QSAKeyStateCache, QSACompressedKeyCache)):
                 _install_backend(layer)
-    logger.info("Qwen4 PCP: %d ordered GDN, %d QSA (%s queries), %d ordered PLE; HC/MoE token sharded",
-                counts[0], counts[1], qsa_mode, counts[2])
+    logger.info("Qwen4 PCP: %d GDN (%s), %d QSA (%s queries), %d ordered PLE; HC/MoE token sharded",
+                counts[0], gdn_mode, counts[1], qsa_mode, counts[2])

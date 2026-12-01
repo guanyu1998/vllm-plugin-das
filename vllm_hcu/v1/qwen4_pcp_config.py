@@ -3,6 +3,20 @@
 
 from __future__ import annotations
 
+import os
+
+
+def qwen4_gdn_mode(config) -> str:
+    options = getattr(config, "additional_config", None) or {}
+    mode = options.get("qwen4_pcp_gdn_mode", "head")
+    if mode not in ("replicated", "head", "prefix_scan"):
+        raise ValueError("qwen4_pcp_gdn_mode must be 'replicated', 'head' or 'prefix_scan'")
+    if os.environ.get("VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN", "0").lower() in (
+        "1", "true", "yes", "on",
+    ):
+        return "prefix_scan"
+    return mode
+
 
 def is_qwen4_pcp(config) -> bool:
     model = getattr(config, "model_config", None)
@@ -16,10 +30,7 @@ def is_qwen4_pcp(config) -> bool:
 def qwen4_gdn_head_size(config) -> int:
     if not is_qwen4_pcp(config):
         return 1
-    options = getattr(config, "additional_config", None) or {}
-    mode = options.get("qwen4_pcp_gdn_mode", "head")
-    if mode not in ("replicated", "head"):
-        raise ValueError("qwen4_pcp_gdn_mode must be 'replicated' or 'head'")
+    mode = qwen4_gdn_mode(config)
     return config.parallel_config.prefill_context_parallel_size if mode == "head" else 1
 
 
@@ -68,6 +79,6 @@ def validate_qwen4_pcp(config) -> None:
     # Serialize the effective policies before hashing/worker transport, including
     # defaults. Do not mutate a sidecar mapping shared with another config.
     options = dict(getattr(config, "additional_config", None) or {})
-    options["qwen4_pcp_gdn_mode"] = "head" if head_size > 1 else "replicated"
+    options["qwen4_pcp_gdn_mode"] = qwen4_gdn_mode(config)
     options["qwen4_pcp_qsa_mode"] = qsa_mode
     config.additional_config = options

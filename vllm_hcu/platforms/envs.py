@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     VLLM_HCU_FLASH_ATTN_BLOCK_ALIGNMENT_SIZE: Optional[int] = None
     VLLM_HCU_MAMBA_SSM_CACHE_DTYPE: bool = False
     VLLM_HCU_MAMBA_PREFILL_CHECKPOINT: bool = False
+    VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN: bool = False
     VLLM_HCU_USE_AITER_W4A16_MOE: bool = False
     VLLM_HCU_USE_TORCH_EPLB_MAP_RECORD: bool = False
     VLLM_HCU_USE_AITER_MOE_SHUFFLE: bool = True
@@ -332,6 +333,8 @@ def resolve_hcu_flash_attn_mode(explicit_mode: Optional[str]) -> str:
     return "varlen"
 
 hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
+    "VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN": lambda: os.getenv(
+        "VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN", "0").lower() in ("1", "true", "yes", "on"),
     # path to the logs of redirect-output, abstrac of related are ok
 
     # If set, vLLM will transpose weight to use nn layout

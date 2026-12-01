@@ -24,8 +24,8 @@ QSA 查询只选择自己的 `token_to_req`、`logical_positions`、`visible_blo
 ## 配置
 
 需要 Model Runner V2、TP1、PP1、DCP1、EP、eager，条件生成模型加
-`--language-model-only`。这是独立引擎的 PCP 实现；目前显式拒绝 MTP、
-KV transfer/Mooncake、LoRA 和 EPLB，避免把未验证的状态/缓存所有权组合当成支持。
+`--language-model-only`。MTP 和 Mooncake 的接入与验证范围见
+[PCP MTP/PD 文档](qwen4_pcp_mtp_pd.md)；LoRA 和 EPLB 当前仍被显式拒绝。
 不改变原有 PCP1、DeepSeek、GLM 或 SP 路径。
 
 ```bash
@@ -45,6 +45,9 @@ vllm serve /models/Qwen3.8-Flash-Next-w4a8-slimquant-ngram-int8-mtp \
 
 完整环境变量、端口和缓存目录见实验目录 `scripts/serve.sh`。
 默认采用 GDN head 切分与 QSA local 查询。
+设置 `VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN=1` 可开启 GDN token 分片与跨卡
+状态前缀扫描；开关优先于命令中的 head 配置，详细计算、缓存和验证范围见
+[GDN prefix scan](qwen4_gdn_prefix_scan.md)。未设置该变量时沿用默认 head 模式。
 `qwen4_pcp_gdn_mode=replicated` 保留 GDN 复制对照；
 `qwen4_pcp_qsa_mode=replicated` 保留 QSA 完整复制对照。
 切换策略必须重启实例；策略存在 `additional_config` 中，参与配置哈希。
