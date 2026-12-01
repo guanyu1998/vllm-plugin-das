@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_hcu.model_executor.layers.fused_moe import deepep_runtime
+from vllm_hcu.model_executor.layers.fused_moe import config_runtime, deepep_runtime
 from vllm_hcu.model_executor.layers.fused_moe.experts import (
     dpsk_v4_deep_gemm_moe as deepgemm_module,
 )
@@ -21,11 +21,34 @@ from vllm_hcu.model_executor.layers.quantization import (
 _QWEN = "Qwen4ExpForConditionalGeneration"
 
 
+class _ParallelConfig(SimpleNamespace):
+    # Use the plugin property and upstream backend selectors together. A
+    # backend string alone must not advertise an internal dispatch kernel.
+    use_all2all_kernels = property(config_runtime.use_all2all_kernels)
+
+    @property
+    def use_deepep_auto_kernels(self):
+        return self._force_auto_kernels or config_runtime.use_deepep_auto_kernels(self)
+
+    @property
+    def use_deepep_ht_kernels(self):
+        from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+        return FusedMoEParallelConfig.use_deepep_ht_kernels.fget(self)
+
+    @property
+    def use_deepep_ll_kernels(self):
+        from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+        return FusedMoEParallelConfig.use_deepep_ll_kernels.fget(self)
+
+
 def _moe(
     backend: str,
     architecture: str = _QWEN,
     *,
     dp_size: int = 4,
+    pcp_size: int = 1,
     use_ep: bool = True,
     activation: str = "silu",
     moe_backend: str = "deep_gemm",
@@ -36,15 +59,14 @@ def _moe(
     return SimpleNamespace(
         activation=SimpleNamespace(value=activation),
         moe_backend=moe_backend,
-        moe_parallel_config=SimpleNamespace(
+        moe_parallel_config=_ParallelConfig(
             dp_size=dp_size,
-            pcp_size=1,
+            pcp_size=pcp_size,
+            is_sequence_parallel=False,
             use_ep=use_ep,
             all2all_backend=backend,
-            use_deepep_auto_kernels=auto_kernels,
             enable_eplb=enable_eplb,
-            use_deepep_ht_kernels=backend == "deepep_high_throughput",
-            use_deepep_ll_kernels=backend == "deepep_low_latency",
+            _force_auto_kernels=auto_kernels,
         ),
         _hcu_vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(architectures=[architecture])
@@ -69,7 +91,8 @@ def hcu_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     [("deepep_high_throughput", False), ("deepep_low_latency", True)],
 )
 @pytest.mark.parametrize(
-    "architecture", ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"]
+    "architecture",
+    ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration", "Qwen4ExpMTP"],
 )
 def test_fixed_deepep_role_for_qwen4exp(
     hcu_runtime: None, backend: str, expected: bool, architecture: str
@@ -79,6 +102,44 @@ def test_fixed_deepep_role_for_qwen4exp(
     assert deepep_runtime.slimquant_w4a8_fixed_deepep_use_low_latency(moe) is expected
     # A supported fixed layout is not a deepep_auto route.
     assert deepep_runtime.slimquant_w4a8_uses_deepep_auto(moe) is False
+
+
+@pytest.mark.hcu
+@pytest.mark.parametrize("pcp_size", [4, 8])
+@pytest.mark.parametrize("architecture", [_QWEN, "Qwen4ExpMTP"])
+@pytest.mark.parametrize("persisted_architecture", [False, True])
+def test_fixed_ht_pcp_without_dp_selects_main_and_draft_models(
+    monkeypatch, hcu_runtime, pcp_size, architecture, persisted_architecture
+):
+    import vllm.config
+
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: None)
+    moe = _moe(
+        "deepep_high_throughput", architecture, dp_size=1, pcp_size=pcp_size
+    )
+    if persisted_architecture:
+        del moe._hcu_vllm_config
+        moe._hcu_model_architectures = (architecture,)
+
+    assert moe.moe_parallel_config.use_deepep_ht_kernels
+    assert not moe.moe_parallel_config.use_deepep_ll_kernels
+    assert deepep_runtime.slimquant_w4a8_fixed_deepep_use_low_latency(moe) is False
+    assert deepep_runtime.slimquant_w4a8_uses_deepep_auto(moe) is False
+
+
+@pytest.mark.hcu
+@pytest.mark.parametrize("pcp_size", [4, 8])
+@pytest.mark.parametrize(
+    ("backend", "use_ep"),
+    [("deepep_low_latency", True), ("deepep_high_throughput", False)],
+)
+def test_fixed_deepep_pcp_without_dp_rejects_ll_and_missing_ep(
+    hcu_runtime, pcp_size, backend, use_ep
+):
+    with pytest.raises(ValueError, match="requires dp_size > 1"):
+        deepep_runtime.slimquant_w4a8_fixed_deepep_use_low_latency(
+            _moe(backend, dp_size=1, pcp_size=pcp_size, use_ep=use_ep)
+        )
 
 
 @pytest.mark.hcu
@@ -145,14 +206,24 @@ def test_fixed_deepep_requires_rocm(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.hcu
 @pytest.mark.parametrize(
-    ("backend", "use_low_latency"),
-    [("deepep_high_throughput", False), ("deepep_low_latency", True)],
+    ("backend", "use_low_latency", "dp_size", "pcp_size", "architecture"),
+    [
+        ("deepep_high_throughput", False, 4, 1, _QWEN),
+        ("deepep_low_latency", True, 4, 1, _QWEN),
+        ("deepep_high_throughput", False, 1, 4, _QWEN),
+        ("deepep_high_throughput", False, 1, 8, _QWEN),
+        ("deepep_high_throughput", False, 1, 4, "Qwen4ExpMTP"),
+        ("deepep_high_throughput", False, 1, 8, "Qwen4ExpMTP"),
+    ],
 )
 def test_fixed_deepep_builds_w4a8_deepgemm_kernel_not_aiter(
     monkeypatch: pytest.MonkeyPatch,
     hcu_runtime: None,
     backend: str,
     use_low_latency: bool,
+    dp_size: int,
+    pcp_size: int,
+    architecture: str,
 ) -> None:
     factory_calls: list[dict[str, object]] = []
     processed_layers: list[object] = []
@@ -193,7 +264,7 @@ def test_fixed_deepep_builds_w4a8_deepgemm_kernel_not_aiter(
         lambda *_args: pytest.fail("fixed W4A8 must execute its DeepGEMM kernel"),
     )
 
-    moe = _moe(backend)
+    moe = _moe(backend, architecture, dp_size=dp_size, pcp_size=pcp_size)
     method = slimquant_w4a8.SlimQuantW4A8Int8AiterMoEMethod(object(), moe)
     routing_tables = (object(), object(), object())
     layer = SimpleNamespace(
@@ -251,10 +322,12 @@ def _w4a8_quant_config(layer_scale: torch.Tensor):
 
 @pytest.mark.hcu
 @pytest.mark.parametrize(
-    ("backend", "use_low_latency", "pf_tokens", "expected_tokens"),
+    ("backend", "use_low_latency", "pf_tokens", "expected_tokens", "dp", "pcp"),
     [
-        ("deepep_high_throughput", False, None, 8192),
-        ("deepep_low_latency", True, 128, 128),
+        ("deepep_high_throughput", False, None, 8192, 4, 1),
+        ("deepep_low_latency", True, 128, 128, 4, 1),
+        ("deepep_high_throughput", False, None, 8192, 1, 4),
+        ("deepep_high_throughput", False, None, 8192, 1, 8),
     ],
 )
 def test_fixed_deepep_factory_uses_role_fixed_experts_and_single_prepare_finalize(
@@ -263,12 +336,14 @@ def test_fixed_deepep_factory_uses_role_fixed_experts_and_single_prepare_finaliz
     use_low_latency: bool,
     pf_tokens: int | None,
     expected_tokens: int,
+    dp: int,
+    pcp: int,
 ) -> None:
     from vllm.model_executor.layers.fused_moe import all2all_utils
 
     prepare_finalize = SimpleNamespace(
         max_num_tokens_per_rank=lambda: pf_tokens,
-        num_dispatchers=lambda: 4,
+        num_dispatchers=lambda: dp * pcp,
     )
     pf_calls: list[dict[str, object]] = []
 
@@ -296,7 +371,7 @@ def test_fixed_deepep_factory_uses_role_fixed_experts_and_single_prepare_finaliz
     monkeypatch.setattr(deepgemm_module, "DeepEPAutoW4A8Experts", FakeExperts)
     monkeypatch.setattr(deepgemm_module.mk, "FusedMoEKernel", FakeKernel)
 
-    moe = _moe(backend, max_num_tokens=8192)
+    moe = _moe(backend, dp_size=dp, pcp_size=pcp, max_num_tokens=8192)
     routing_tables = (object(), object(), object())
     quant_config = _w4a8_quant_config(torch.ones((2, 8, 1)))
 
@@ -311,11 +386,73 @@ def test_fixed_deepep_factory_uses_role_fixed_experts_and_single_prepare_finaliz
     assert len(expert_calls) == 1
     assert expert_calls[0]["fixed_use_low_latency"] is use_low_latency
     assert expert_calls[0]["max_num_tokens"] == expected_tokens
-    assert expert_calls[0]["num_dispatchers"] == 4
+    assert expert_calls[0]["num_dispatchers"] == dp * pcp
     assert expert_calls[0]["quant_config"] is quant_config
     assert len(kernel_calls) == 1
     assert kernel_calls[0][0] is prepare_finalize
     assert kernel_calls[0][1] is expert_instances[0]
+
+
+@pytest.mark.hcu
+@pytest.mark.parametrize("pcp", [4, 8])
+def test_fixed_ht_prepare_finalize_keeps_pcp_dispatchers_with_dp_one(monkeypatch, pcp):
+    from vllm.model_executor.layers.fused_moe import all2all_utils
+
+    buffer = object()
+    handle_calls = []
+    manager = SimpleNamespace(
+        world_size=pcp,
+        dp_world_size=1,
+        rank=pcp - 1,
+        get_handle=lambda args: (handle_calls.append(args), buffer)[1],
+    )
+    monkeypatch.setattr(all2all_utils, "get_ep_all2all_manager", lambda _: manager)
+    moe = _moe("deepep_high_throughput", dp_size=1, pcp_size=pcp)
+    moe.dp_size = 1
+    moe.num_local_experts = 32
+    moe.use_deepep_ht_kernels = moe.moe_parallel_config.use_deepep_ht_kernels
+
+    pf = all2all_utils.maybe_make_prepare_finalize(
+        moe=moe,
+        quant_config=_w4a8_quant_config(torch.ones((2, 8, 1))),
+        allow_new_interface=True,
+    )
+
+    assert handle_calls == [{}]
+    assert pf.buffer is buffer
+    assert pf.dp_size == 1
+    assert pf.num_dispatchers() == pcp
+    assert pf.rank_expert_offset == (pcp - 1) * 32
+    assert pf.output_is_reduced()
+
+
+@pytest.mark.parametrize("empty_view", ["ids", "weights", "both", "neither"])
+def test_ht_empty_sender_normalizes_topk_storage_before_native_dispatch(empty_view):
+    ids = torch.ones((1, 2), dtype=torch.int64)[:0]
+    weights = torch.tensor([0.25, 0.75]).expand(0, -1).contiguous()
+    if empty_view not in ("ids", "both"):
+        ids = torch.empty((0, 2), dtype=torch.int64)
+    if empty_view not in ("weights", "both"):
+        weights = torch.empty((0, 2), dtype=torch.float32)
+    calls = []
+    pf = SimpleNamespace(_do_dispatch=lambda **kwargs: calls.append(kwargs))
+    quant = _w4a8_quant_config(torch.ones((2, 8, 1)))
+    hidden = torch.empty((0, 4), dtype=torch.bfloat16)
+
+    deepep_runtime.ht_prepare_async(
+        SimpleNamespace(), pf, hidden, weights, ids, 8, None, False, quant,
+        defer_input_quant=True,
+    )
+
+    assert len(calls) == 1  # Empty senders still participate in the collective.
+    assert calls[0]["tokens"] is hidden
+    for name, source in (("rank_topk_ids", ids), ("rank_topk_weights", weights)):
+        normalized = calls[0][name]
+        assert normalized.shape == (0, 2)
+        assert normalized.dtype == source.dtype
+        assert normalized.device == source.device
+        assert normalized.untyped_storage().nbytes() == 0
+        assert normalized.data_ptr() == 0
 
 
 @pytest.mark.hcu

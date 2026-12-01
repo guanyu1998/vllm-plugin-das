@@ -1,0 +1,513 @@
+{
+  "date": "2026-12-01",
+  "host": "m10r1n10",
+  "plugin_base_commit": "80ca138a90bebfe8cd3b9b01264534843da3925c",
+  "vllm_commit": "29071fe0e8ed6b891f70d0845e654dd8cc13148f",
+  "vllm_worktree_clean": true,
+  "packages": {
+    "torch": "2.11.0+dtk2610.2610291927.g16055f",
+    "deep_ep": "1.1.1+dtk2610.torch2110.2610290952.gca1950",
+    "deepgemm": "2.1.0+dtk2610.torch2110.2610301516.gedf118",
+    "lightop": "0.6.0+dtk2610.torch2110.2611010050.ge6b5db"
+  },
+  "probe": "tools/probe_qwen4_pcp_fixed_ht.py",
+  "scope": "Real DeepEP HT buffer + plugin W4A8 HIPC kernels; synthetic weights and EP manager facade. No full model, GDN, PD transfer, or mass2 validation.",
+  "shape": {
+    "hidden": 2560,
+    "logical_intermediate": 640,
+    "physical_intermediate": 768,
+    "local_experts": 2,
+    "top_k": 2
+  },
+  "comparison": {
+    "reference": "Analytic SwiGLU with expert-dependent down-projection scales",
+    "rtol": 0.03,
+    "atol": 0.003
+  },
+  "cpu_runs": [
+    {
+      "files": [
+        "test_slimquant_w4a8_fixed_deepep.py",
+        "test_glm52_pcp_moe.py",
+        "test_moe_deepep.py"
+      ],
+      "passed": 219
+    },
+    {
+      "files": [
+        "test_qwen4_pcp.py",
+        "test_qwen4_pcp_adapters.py",
+        "test_qwen4_pcp_mtp_pd.py",
+        "test_compressed_tensors_w4a8.py",
+        "test_deepep_exact_ht_layout.py",
+        "test_deepep_ht_dispatch_lifetime.py"
+      ],
+      "passed": 154,
+      "subtests_passed": 4
+    },
+    {
+      "files": [
+        "test_slimquant_w4a8_fixed_deepep.py",
+        "test_glm52_pcp_moe.py",
+        "test_deepep_ht_dispatch_lifetime.py",
+        "test_deepep_exact_ht_layout.py"
+      ],
+      "passed": 105,
+      "subtests_passed": 4,
+      "note": "After the empty-sender fix; overlaps earlier runs and includes four new storage ABI regressions."
+    }
+  ],
+  "hardware_runs": [
+    {
+      "pcp": 4,
+      "ep": 4,
+      "dp": 1,
+      "process_exit_code": 0,
+      "log": "/tmp/qwen4_pcp_fixed_ht_probe4_retry.log",
+      "rank_checks": [
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 0,
+          "scenario": "empty_sender",
+          "tokens": 3,
+          "max_abs_error": 0.0001010894775390625,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 1,
+          "scenario": "empty_sender",
+          "tokens": 4,
+          "max_abs_error": 0.004001498222351074,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 2,
+          "scenario": "empty_sender",
+          "tokens": 5,
+          "max_abs_error": 0.01801609992980957,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 3,
+          "scenario": "empty_sender",
+          "tokens": 0,
+          "max_abs_error": 0,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 0,
+          "scenario": "hot_expert",
+          "tokens": 3,
+          "max_abs_error": 0.0006328225135803223,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 1,
+          "scenario": "hot_expert",
+          "tokens": 4,
+          "max_abs_error": 0.0008415877819061279,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 2,
+          "scenario": "hot_expert",
+          "tokens": 5,
+          "max_abs_error": 0.0008415877819061279,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 3,
+          "scenario": "hot_expert",
+          "tokens": 6,
+          "max_abs_error": 0.0018974542617797852,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 0,
+          "scenario": "replicated_mtp",
+          "tokens": 4,
+          "max_abs_error": 0.0033663511276245117,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 1,
+          "scenario": "replicated_mtp",
+          "tokens": 4,
+          "max_abs_error": 0.0033663511276245117,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 2,
+          "scenario": "replicated_mtp",
+          "tokens": 4,
+          "max_abs_error": 0.0033663511276245117,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 3,
+          "scenario": "replicated_mtp",
+          "tokens": 4,
+          "max_abs_error": 0.0033663511276245117,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 0,
+          "scenario": "sharded",
+          "tokens": 3,
+          "max_abs_error": 0.0001010894775390625,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 1,
+          "scenario": "sharded",
+          "tokens": 4,
+          "max_abs_error": 0.004001498222351074,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 2,
+          "scenario": "sharded",
+          "tokens": 5,
+          "max_abs_error": 0.01801609992980957,
+          "status": "PASS"
+        },
+        {
+          "world": 4,
+          "dp": 1,
+          "rank": 3,
+          "scenario": "sharded",
+          "tokens": 6,
+          "max_abs_error": 0.010978221893310547,
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "pcp": 8,
+      "ep": 8,
+      "dp": 1,
+      "process_exit_code": 0,
+      "log": "/tmp/qwen4_pcp_fixed_ht_probe8.log",
+      "rank_checks": [
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 0,
+          "scenario": "empty_sender",
+          "tokens": 3,
+          "max_abs_error": 0.00016173720359802246,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 1,
+          "scenario": "empty_sender",
+          "tokens": 4,
+          "max_abs_error": 0.013105154037475586,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 2,
+          "scenario": "empty_sender",
+          "tokens": 5,
+          "max_abs_error": 0.023505210876464844,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 3,
+          "scenario": "empty_sender",
+          "tokens": 6,
+          "max_abs_error": 0.02866649627685547,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 4,
+          "scenario": "empty_sender",
+          "tokens": 7,
+          "max_abs_error": 0.1179351806640625,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 5,
+          "scenario": "empty_sender",
+          "tokens": 8,
+          "max_abs_error": 0.10886383056640625,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 6,
+          "scenario": "empty_sender",
+          "tokens": 9,
+          "max_abs_error": 0.1046895980834961,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 7,
+          "scenario": "empty_sender",
+          "tokens": 0,
+          "max_abs_error": 0,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 0,
+          "scenario": "hot_expert",
+          "tokens": 3,
+          "max_abs_error": 0.0006328225135803223,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 1,
+          "scenario": "hot_expert",
+          "tokens": 4,
+          "max_abs_error": 0.0008415877819061279,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 2,
+          "scenario": "hot_expert",
+          "tokens": 5,
+          "max_abs_error": 0.0008415877819061279,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 3,
+          "scenario": "hot_expert",
+          "tokens": 6,
+          "max_abs_error": 0.0018974542617797852,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 4,
+          "scenario": "hot_expert",
+          "tokens": 7,
+          "max_abs_error": 0.015875816345214844,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 5,
+          "scenario": "hot_expert",
+          "tokens": 8,
+          "max_abs_error": 0.015875816345214844,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 6,
+          "scenario": "hot_expert",
+          "tokens": 9,
+          "max_abs_error": 0.015875816345214844,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 7,
+          "scenario": "hot_expert",
+          "tokens": 10,
+          "max_abs_error": 0.015875816345214844,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 0,
+          "scenario": "replicated_mtp",
+          "tokens": 4,
+          "max_abs_error": 0.0014609098434448242,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 1,
+          "scenario": "replicated_mtp",
+          "tokens": 4,
+          "max_abs_error": 0.0014609098434448242,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 2,
+          "scenario": "replicated_mtp",
+          "tokens": 4,
+          "max_abs_error": 0.0014609098434448242,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 3,
+          "scenario": "replicated_mtp",
+          "tokens": 4,
+          "max_abs_error": 0.0014609098434448242,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 4,
+          "scenario": "replicated_mtp",
+          "tokens": 4,
+          "max_abs_error": 0.0014609098434448242,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 5,
+          "scenario": "replicated_mtp",
+          "tokens": 4,
+          "max_abs_error": 0.0014609098434448242,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 6,
+          "scenario": "replicated_mtp",
+          "tokens": 4,
+          "max_abs_error": 0.0014609098434448242,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 7,
+          "scenario": "replicated_mtp",
+          "tokens": 4,
+          "max_abs_error": 0.0014609098434448242,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 0,
+          "scenario": "sharded",
+          "tokens": 3,
+          "max_abs_error": 0.00016173720359802246,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 1,
+          "scenario": "sharded",
+          "tokens": 4,
+          "max_abs_error": 0.013105154037475586,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 2,
+          "scenario": "sharded",
+          "tokens": 5,
+          "max_abs_error": 0.023505210876464844,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 3,
+          "scenario": "sharded",
+          "tokens": 6,
+          "max_abs_error": 0.02866649627685547,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 4,
+          "scenario": "sharded",
+          "tokens": 7,
+          "max_abs_error": 0.1179351806640625,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 5,
+          "scenario": "sharded",
+          "tokens": 8,
+          "max_abs_error": 0.10886383056640625,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 6,
+          "scenario": "sharded",
+          "tokens": 9,
+          "max_abs_error": 0.1046895980834961,
+          "status": "PASS"
+        },
+        {
+          "world": 8,
+          "dp": 1,
+          "rank": 7,
+          "scenario": "sharded",
+          "tokens": 10,
+          "max_abs_error": 0.17441558837890625,
+          "status": "PASS"
+        }
+      ]
+    }
+  ],
+  "deepep_distribution": "deep-ep-shca"
+}

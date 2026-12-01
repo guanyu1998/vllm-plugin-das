@@ -7033,6 +7033,33 @@ def test_deepep_auto_uses_internal_dispatch_for_pcp_without_dp(monkeypatch, pcp)
     assert not parallel.use_deepep_auto_kernels
 
 
+@pytest.mark.parametrize("pcp", [4, 8])
+@pytest.mark.parametrize(
+    ("backend", "enabled"),
+    [
+        ("deepep_high_throughput", True),
+        ("deepep_low_latency", False),
+        ("allgather_reducescatter", False),
+    ],
+)
+def test_fixed_pcp_backend_capability_is_installed_by_plugin(
+    monkeypatch, pcp, backend, enabled
+):
+    import vllm.config
+
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: None)
+    module = _fake_config_module()
+    patch_config.apply_to_module(module)
+    upstream = SimpleNamespace(all2all_backend=backend, enable_expert_parallel=True)
+    parallel = module.FusedMoEParallelConfig.make(1, pcp, 1, 1, upstream)
+    parallel.is_sequence_parallel = False
+    assert parallel.use_all2all_kernels is enabled
+    assert not parallel.use_deepep_auto_kernels
+    assert not parallel.use_batched_activation_format
+    parallel.use_ep = False
+    assert not parallel.use_all2all_kernels
+
+
 @pytest.mark.parametrize(
     "mode", ["shared", "disabled", "master_disabled", "layouts_differ"]
 )

@@ -334,6 +334,7 @@ _FIXED_DEEPEP_W4A8_ARCHITECTURES = frozenset(
     {
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpMTP",
     }
 )
 
@@ -345,10 +346,11 @@ def slimquant_w4a8_fixed_deepep_use_low_latency(
 
     Returns ``False`` for ``deepep_high_throughput`` and ``True`` for
     ``deepep_low_latency`` when the model is a supported SiLU architecture
-    (Qwen4Exp), and ``None`` for every other combination so the caller keeps
-    its existing routing.  Both fixed layouts reuse the role-fixed SiLU
-    HIPC experts of ``deepep_auto``, which already pad Qwen's 640-wide
+    (Qwen4Exp, including MTP), and ``None`` for every other combination so the
+    caller keeps its existing routing. Both fixed layouts reuse the role-fixed
+    SiLU HIPC experts of ``deepep_auto``, which already pad Qwen's 640-wide
     intermediate dimension to the HIPC contract.
+    Fixed HT accepts PCP-only EP groups; fixed LL still requires DP > 1.
     """
 
     parallel_config = getattr(moe_config, "moe_parallel_config", None)
@@ -361,12 +363,19 @@ def slimquant_w4a8_fixed_deepep_use_low_latency(
 
     route = f"fixed {all2all_backend}"
     if not (
-        getattr(parallel_config, "dp_size", 1) > 1
-        and getattr(parallel_config, "use_ep", False)
+        getattr(parallel_config, "use_ep", False)
+        and (
+            getattr(parallel_config, "dp_size", 1) > 1
+            or (
+                all2all_backend == "deepep_high_throughput"
+                and getattr(parallel_config, "pcp_size", 1) > 1
+            )
+        )
     ):
         raise ValueError(
             f"SlimQuant W4A8 {route} requires dp_size > 1 with expert "
-            "parallelism enabled"
+            "parallelism enabled, or pcp_size > 1 with expert parallelism "
+            "enabled for deepep_high_throughput"
         )
     if getattr(parallel_config, "use_deepep_auto_kernels", False) is True:
         raise ValueError(
@@ -767,6 +776,13 @@ def ht_prepare_async(
     quant_config,
     defer_input_quant=False,
 ):
+    if topk_ids.size(0) == 0:
+        # An empty slice/expand may retain a non-null storage pointer while
+        # its freshly allocated counterpart has a null pointer. DeepEP HT
+        # requires top-k IDs and weights to agree on nullness even when this
+        # rank sends no tokens (it must still receive and combine peer rows).
+        topk_ids = topk_ids.new_empty(topk_ids.shape)
+        topk_weights = topk_weights.new_empty(topk_weights.shape)
     if apply_router_weight_on_input:
         if topk_ids.size(1) != 1:
             raise ValueError("DeepEP HT apply_router_weight_on_input requires topk=1")

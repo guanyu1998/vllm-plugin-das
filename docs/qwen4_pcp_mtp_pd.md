@@ -24,6 +24,7 @@ export VLLM_HCU_DISABLE_QSA=0 VLLM_KV_CACHE_LAYOUT=BLHNC
 # 加入原有 vllm serve 命令：
 --tensor-parallel-size 1 --data-parallel-size 1 \
 --prefill-context-parallel-size 4 --enable-expert-parallel \
+--all2all-backend deepep_high_throughput --moe-backend deep_gemm \
 --language-model-only --enforce-eager --no-async-scheduling \
 --additional-config '{"qwen4_pcp_gdn_mode":"head","qwen4_pcp_qsa_mode":"local"}' \
 --speculative-config.method mtp --speculative-config.num-speculative-tokens 3 \
@@ -33,6 +34,53 @@ export VLLM_HCU_DISABLE_QSA=0 VLLM_KV_CACHE_LAYOUT=BLHNC
 D 端可继续使用 TP1 / DP4 / EP4、PCP1 和相同 MTP 参数，KV role 改为
 `kv_consumer`。P 与 D 的 HTTP、DP master、Mooncake bootstrap 端口必须分别配置。
 Proxy 使用 `examples/disaggregated_serving_mooncake/mooncake_connector_proxy_hcu.py`。
+
+## DP1 + PCP 的固定 DeepEP HT
+
+SlimQuant W4A8 的 Qwen4Exp 主模型和 `Qwen4ExpMTP` 草稿模型支持上述固定
+HT 配置；PCP8 将 `--prefill-context-parallel-size` 改为 `8`。EP communicator
+包含 PCP ranks，即使 DP 为 1，HT 仍按 EP ranks 分发和合并 token。
+插件启用内部 all-to-all 标记，MoE runner 因而跳过外层 PCP
+all-gather/reduce-scatter，路由输入、padding 和最终输出保持调用方的 token 布局。
+固定 HT 的接收 workspace 按 dispatcher 数保留容量，不能用 DP=1 缩小为单个
+sender 的容量，MTP 的复制 batch 也须保留这一容量。
+对于空 sender，插件在 HT prepare 中把空 top-k IDs/weights 统一为独立的空
+storage，避免 slice/expand 保留的 storage 指针触发 DeepEP 原生断言；该 rank
+仍参与 dispatch/combine，以处理其它 rank 发来的 token。
+
+该适配仍要求 EP、SiLU、HCU HIPC runtime，以及 `moe_backend=deep_gemm`
+或 `auto`，不支持 EPLB。DP1 + PCP 的固定 `deepep_low_latency` 未开放。
+`VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN=1` 是独立的 GDN 选项，无需为 HT 改变它。
+
+固定 HT 的 CPU 回归入口（不代表整模型精度或 mass2 性能验证）：
+
+```bash
+VLLM_PLUGINS=__disabled__ PYTHONDONTWRITEBYTECODE=1 \
+PYTHONPATH="$PWD:$PWD/../vllm" .venv/bin/python -m pytest -q \
+  tests/runtime_patch/test_slimquant_w4a8_fixed_deepep.py \
+  tests/runtime_patch/test_glm52_pcp_moe.py \
+  tests/runtime_patch/test_moe_deepep.py
+```
+
+独立多卡算子探测使用小型合成专家、640 维逻辑中间层及逐专家不同的权重
+scale，对照解析的 SwiGLU 结果。覆盖分片输入、MTP 复制输入、空 sender 和
+热点专家（部分 rank 不接收 token）；它使用真实 DeepEP buffer 和 HIPC
+DeepGEMM kernel，EP manager 由小型 facade 提供 DP1/PCP 拓扑。它不加载模型，
+不验证 GDN、PD 传输、整模型精度或 mass2 性能。
+
+```bash
+VLLM_PLUGINS=__disabled__ PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 \
+PYTHONPATH="$PWD:$PWD/../vllm" .venv/bin/python -m torch.distributed.run \
+  --standalone --nproc-per-node=4 tools/probe_qwen4_pcp_fixed_ht.py
+# PCP8 使用 --nproc-per-node=8。
+```
+
+2026-12-01 在 10 节点实测：PCP4、PCP8 的四种场景全部通过，分别完成
+16、32 次逐 rank 结果比较，容差为 `rtol=0.03, atol=0.003`。CPU 分组回归
+为 219 和 154 项通过；空 sender 修复后相关 105 项复跑通过，其中包含新增的
+4 项空 storage 回归，复跑数量与前两组有重叠。环境、版本、逐 rank 误差和
+测试分组保存在[验证记录](validation/qwen4_pcp_fixed_ht_results.json)。
+下文历史整模型精度结果属于各自实验配置，不代表固定 HT 已完成整模型验证。
 
 ## MTP 状态顺序
 

@@ -142,7 +142,11 @@ def use_all2all_kernels(parallel_config: object) -> bool:
             or parallel_config.is_sequence_parallel
             or (
                 getattr(parallel_config, "pcp_size", 1) > 1
-                and getattr(parallel_config, "all2all_backend", None) == "deepep_auto"
+                # HT dispatches across the EP group, which includes PCP ranks.
+                # Advertising internal dispatch also suppresses the runner's
+                # fallback PCP all-gather/reduce-scatter around that kernel.
+                and getattr(parallel_config, "all2all_backend", None)
+                in ("deepep_auto", "deepep_high_throughput")
             )
         )
         and parallel_config.use_ep
