@@ -22,6 +22,8 @@ import torch.distributed
 import torch.nn as nn
 from tqdm import tqdm
 
+from vllm_hcu.v1.mamba_checkpoint import checkpoint_runner_scope
+
 import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
@@ -4038,6 +4040,7 @@ class GPUModelRunner(
         return bool(self.discard_request_mask.np[:num_reqs].all())
 
     @torch.inference_mode()
+    @checkpoint_runner_scope
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",

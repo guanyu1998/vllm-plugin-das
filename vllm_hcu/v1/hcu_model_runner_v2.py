@@ -9,6 +9,12 @@ from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
+from vllm_hcu.v1.mamba_checkpoint import (
+    TARGETS_ATTRIBUTE,
+    bind_checkpoint_requests,
+    checkpoint_step_scope,
+)
+
 import numpy as np
 import torch
 
@@ -555,6 +561,11 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
             from vllm_hcu.v1.glm53_pcp import bind_glm53_pcp_batch
 
             bind_glm53_pcp_batch(self.pcp_manager, input_batch)
+        if getattr(scheduler_output, TARGETS_ATTRIBUTE, None):
+            checkpoint_batch = input_batch
+            if is_qwen4_pcp(self.vllm_config) and self.pcp_manager is not None:
+                checkpoint_batch = self.pcp_manager._global_batch
+            bind_checkpoint_requests(checkpoint_batch.req_ids)
         return input_batch
 
     @functools.wraps(GPUModelRunner.execute_model)
@@ -571,7 +582,11 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
             scope = glm53_pcp_step_scope()
             if kwargs.get("dummy_run", False) and is_glm53_pcp(self.vllm_config):
                 dummy_scope = replicated_mtp_batch_scope()
-        with deepep_auto_request_phase_scope(), scope, dummy_scope:
+        scheduler_output = args[0] if args else kwargs.get("scheduler_output")
+        with (
+            deepep_auto_request_phase_scope(), scope, dummy_scope,
+            checkpoint_step_scope(scheduler_output),
+        ):
             dummy_phase = _DEEPEP_AUTO_DUMMY_PHASE.get()
             if (
                 dummy_phase is not None

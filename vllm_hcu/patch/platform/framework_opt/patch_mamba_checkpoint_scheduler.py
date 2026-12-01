@@ -24,7 +24,10 @@ from .patch_mamba_checkpoint_interface import is_mamba_prefill_checkpoint_valid
 
 TARGET_MODULE = "vllm.v1.core.sched.scheduler"
 PATCH_ID = "platform.framework_opt.mamba.checkpoint_scheduler"
-TARGETS = (f"{TARGET_MODULE}.Scheduler._mamba_block_aligned_split",)
+TARGETS = (
+    f"{TARGET_MODULE}.Scheduler._mamba_block_aligned_split",
+    f"{TARGET_MODULE}.Scheduler._update_after_schedule",
+)
 _MARKER = "_vllm_hcu_mamba_checkpoint_scheduler_applied"
 _WRAPPER = "_vllm_hcu_mamba_checkpoint_scheduler_wrapper"
 
@@ -94,7 +97,12 @@ def apply_to_module(module: ModuleType) -> bool:
     target = load_exact_module(TARGET_MODULE, module)
     scheduler = require_class(target, "Scheduler", f"{TARGET_MODULE}.Scheduler")
     name = "_mamba_block_aligned_split"
-    if already_applied(target, _MARKER, ((scheduler, name, _WRAPPER),)):
+    if already_applied(
+        target,
+        _MARKER,
+        ((scheduler, name, _WRAPPER),
+         (scheduler, "_update_after_schedule", _WRAPPER)),
+    ):
         return False
     original = require_callable(scheduler, name, TARGETS[0])
     require_signature_prefix(
@@ -109,6 +117,25 @@ def apply_to_module(module: ModuleType) -> bool:
         ),
     )
     adapted = _adapt_split(original)
+    original_update = require_callable(
+        scheduler, "_update_after_schedule", TARGETS[1]
+    )
+    require_signature_prefix(original_update, TARGETS[1], ("self", "scheduler_output"))
+
+    @functools.wraps(original_update)
+    def update_after_schedule(self, scheduler_output):
+        result = original_update(self, scheduler_output)
+        from vllm_hcu.v1.mamba_checkpoint import collect_checkpoint_targets
+
+        # The native schedule calls this hook just before returning its output.
+        # Keep schedule itself inspectable: the prefill delayer AST-rewrites it
+        # per EngineCore and deliberately rejects closure wrappers.
+        collect_checkpoint_targets(
+            scheduler_output,
+            self.kv_cache_config,
+            self.kv_cache_manager.coordinator.single_type_managers,
+        )
+        return result
 
     @functools.wraps(original)
     def split(
@@ -127,10 +154,13 @@ def apply_to_module(module: ModuleType) -> bool:
         )
 
     setattr(split, _WRAPPER, True)
+    setattr(update_after_schedule, _WRAPPER, True)
     # Also handle discovery after Scheduler imported the upstream predicate.
     target.is_mamba_prefill_checkpoint_valid = is_mamba_prefill_checkpoint_valid
     target._vllm_hcu_original_checkpoint_split = original
+    target._vllm_hcu_original_checkpoint_update_after_schedule = original_update
     setattr(scheduler, name, split)
+    scheduler._update_after_schedule = update_after_schedule
     setattr(target, _MARKER, True)
     return True
 

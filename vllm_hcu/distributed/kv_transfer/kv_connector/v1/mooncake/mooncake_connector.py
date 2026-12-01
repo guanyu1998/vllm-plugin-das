@@ -61,6 +61,12 @@ from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm_hcu.v1.attention.kv_cache_layout import get_kv_cache_layout
+from vllm_hcu.first_token import (
+    FIRST_TOKEN_KEY,
+    FIRST_TOKEN_VERSION,
+    handoff_params,
+    seed_token,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -1200,6 +1206,28 @@ class MooncakeConnectorScheduler:
         # truncation would leave a full-length cache hit against the shorter
         # prompt and nothing left to schedule.
         params = request.kv_transfer_params
+        handoff = handoff_params(params)
+        if handoff is not None:
+            if params.get("do_remote_prefill"):
+                if handoff.get("release_only") or request.abort_immediately:
+                    # EngineCore aborts immediately after scheduler.add_request;
+                    # request_finished sends the empty receive notification.
+                    request.abort_immediately = True
+                    return
+                if not envs.VLLM_USE_V2_MODEL_RUNNER:
+                    raise ValueError("HCU first-token handoff requires V2 model runner")
+                token_id = seed_token(params, request.num_prompt_tokens)
+                if request.max_tokens <= 1:
+                    raise ValueError("HCU first-token decode requires max_tokens > 1")
+                if not getattr(request, "_hcu_first_token_seeded", False):
+                    if request.output_token_ids:
+                        raise ValueError("HCU handoff requires an empty output history")
+                    request.append_output_token_ids(token_id)
+                    request._hcu_first_token_seeded = True
+            elif params.get("do_remote_decode") and request.max_tokens != 1:
+                raise ValueError("HCU first-token producer must generate exactly one token")
+            # P computes h(N), including for GDN; D consumes y1 from h(N).
+            return
         if params is not None and params.get("do_remote_decode") and self._has_mamba:
             self._truncate_mamba_request_for_prefill(request)
 
@@ -1236,9 +1264,11 @@ class MooncakeConnectorScheduler:
             # Remote prefill: get all prompt blocks from remote.
             assert not self.is_kv_producer
             token_ids = request.prompt_token_ids or []
-            count = self._get_remote_prefill_token_count(len(token_ids)) - (
-                num_computed_tokens
+            remote_tokens = (
+                len(token_ids) if handoff_params(params) is not None
+                else self._get_remote_prefill_token_count(len(token_ids))
             )
+            count = remote_tokens - num_computed_tokens
             if count > 0:
                 return count, True
 
@@ -1364,11 +1394,29 @@ class MooncakeConnectorScheduler:
 
         assert not self.is_kv_consumer
 
+        handoff = handoff_params(params)
+        response_params = None
+        if handoff is not None and request.status in (
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_STOPPED,
+        ):
+            if (
+                request.num_computed_tokens < request.num_prompt_tokens
+                or len(request.output_token_ids) != 1
+            ):
+                raise RuntimeError("Incomplete HCU first-token prefill")
+            response_params = {FIRST_TOKEN_KEY: {
+                "version": FIRST_TOKEN_VERSION,
+                "prompt_tokens": request.num_prompt_tokens,
+                "token_id": request.output_token_ids[0],
+                "terminal": request.status == RequestStatus.FINISHED_STOPPED,
+            }}
+
         if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
             # Also include the case of a P/D Prefill request with immediate
             # block free (eg abort). Stop tracking this request.
             self._reqs_not_processed.add(params["transfer_id"])
-            return False, None
+            return False, response_params
 
         # TODO: check whether block_ids actually ever be 0. If not we could
         # remove the conditional below
@@ -1380,7 +1428,7 @@ class MooncakeConnectorScheduler:
                 self.get_sw_clipped_blocks(block_ids),
             )
 
-        return delay_free_blocks, None
+        return delay_free_blocks, response_params
 
 
 class MooncakeConnectorWorker:
@@ -2840,7 +2888,8 @@ class MooncakeConnectorWorker:
             for req_id in err_reqs:
                 pull_meta = pull_metas.get(req_id)
                 if pull_meta is None or (
-                    pull_meta.d_req_id in self._abandoned_pull_reqs
+                    not any(pull_meta.local_block_ids)
+                    or pull_meta.d_req_id in self._abandoned_pull_reqs
                 ):
                     stale_err_reqs.append(req_id)
                 else:
@@ -2849,8 +2898,8 @@ class MooncakeConnectorWorker:
             if stale_err_reqs:
                 logger.warning(
                     "Ignoring stale Mooncake KV receive error for %s: %s. The "
-                    "engine already finished or aborted these requests, so the "
-                    "failure is not propagated.",
+                    "requests are finished/aborted, notification-only, or "
+                    "unknown locally, so the failure is not propagated.",
                     stale_err_reqs,
                     response.err_msg,
                 )
@@ -2885,6 +2934,13 @@ class MooncakeConnectorWorker:
             # No race because we are in async loop.
             pull_meta.pull_tasks_count -= 1
             if pull_meta.pull_tasks_count == 0:
+                if not any(pull_meta.local_block_ids):
+                    # Empty pulls only notify P to release its blocks (e.g.
+                    # first-token-only completion, pre-admission abort, or a
+                    # full local cache hit). D never waited for remote KV and
+                    # may already have deleted the request. Reporting a recv
+                    # here violates the scheduler's request-lifetime contract.
+                    continue
                 self.finished_recving_reqs.add(pull_meta.d_req_id)
                 log_ttft_event(
                     "d_kv_ready",

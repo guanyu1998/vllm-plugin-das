@@ -25,6 +25,7 @@ from .framework_opt import (
     patch_mooncake_connector,
     patch_multiproc_executor,
     patch_output_processor,
+    patch_completion_first_token,
     patch_outputs,
     patch_parallel_state,
     patch_mamba_checkpoint_interface,
@@ -81,6 +82,7 @@ _ORDERED_FRAMEWORK_ADAPTERS = (
     patch_engine_core,
     patch_prefill_delayer,
     patch_output_processor,
+    patch_completion_first_token,
     patch_multiproc_executor,
     patch_outputs,
 )

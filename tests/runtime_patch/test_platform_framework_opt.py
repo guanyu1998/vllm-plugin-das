@@ -529,6 +529,9 @@ def test_engine_core_preserves_draft_token_channel_for_pp_multi_mtp():
 
 def _fake_output_processor_module(calls):
     class OutputProcessor:
+        def add_request(self, request, prompt, *args, **kwargs):
+            pass
+
         def process_outputs(
             self,
             engine_core_outputs,

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Allow an internal checkpoint to reuse a private resumed Mamba slot."""
+"""Validate checkpoint token positions independently of physical placement."""
 
 from __future__ import annotations
 
@@ -32,12 +32,8 @@ def is_mamba_prefill_checkpoint_valid(
     if checkpoint_alignment is None:
         return False
     assert checkpoint_alignment > 0
-    checkpoint_col = (query_end + mamba_block_size - 1) // mamba_block_size - 2
     return (
         query_start % hash_block_size == 0
-        # The initial state is consumed before this private slot is exported.
-        # A column before it, including -1 for a one-block query, is unsafe.
-        and checkpoint_col >= query_start // mamba_block_size
         and query_start + hash_block_size <= checkpoint_position
         and query_start < checkpoint_position < query_end
         and (checkpoint_position - query_start) % checkpoint_alignment == 0

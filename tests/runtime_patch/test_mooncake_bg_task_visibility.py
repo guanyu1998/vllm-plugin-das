@@ -316,6 +316,52 @@ def test_late_error_for_notify_and_free_pull_is_not_reported() -> None:
     assert harness.finished_recving_reqs == set()
 
 
+@pytest.mark.parametrize("blocks", [[], [[], []]])
+@pytest.mark.parametrize("finished", [False, True])
+@pytest.mark.parametrize("success", [False, True])
+def test_notification_only_result_never_reports_remote_kv_ready(
+    blocks, finished, success
+) -> None:
+    """Full local hits and abort-before-allocation only need a P-side release."""
+    harness = _PullResultHarness()
+    if finished:
+        harness.note_finished_requests({"notify"})
+    meta = _pull_meta("notify", blocks=blocks)
+    response = (
+        mooncake_connector.MooncakeXferResponse(
+            status=mooncake_connector.MooncakeXferResponseStatus.FINISH,
+            ok_reqs=["notify"],
+        )
+        if success
+        else _error_response(["notify"])
+    )
+    harness.process_pulling_result(response, {"notify": meta})
+
+    assert harness.finished_recving_reqs == set()
+    assert harness._kv_load_error is None
+    assert meta.pull_tasks_count == 0
+
+
+@pytest.mark.parametrize("aborted", [False, True])
+def test_real_pull_success_is_reported_after_all_peers_reply(aborted) -> None:
+    """An aborted real pull must still release the scheduler's retained blocks."""
+    harness = _PullResultHarness()
+    if aborted:
+        harness.note_finished_requests({"real"})
+    meta = _pull_meta("real", blocks=[[0], []])
+    meta.pull_tasks_count = 2
+    response = mooncake_connector.MooncakeXferResponse(
+        status=mooncake_connector.MooncakeXferResponseStatus.FINISH,
+        ok_reqs=["real"],
+    )
+    harness.process_pulling_result(response, {"real": meta})
+    assert harness.finished_recving_reqs == set()
+    harness.process_pulling_result(response, {"real": meta})
+    assert harness.finished_recving_reqs == {"real"}
+    assert meta.pull_tasks_count == 0
+    assert harness._kv_load_error is None
+
+
 def test_unattributable_error_id_is_not_fatal() -> None:
     """An error id that matches no local pull cannot be blamed on live traffic."""
     harness = _PullResultHarness()

@@ -87,6 +87,91 @@ def test_metadata_uses_own_group_and_excludes_spec_rows(monkeypatch):
     assert getattr(other, checkpoints.CHECKPOINT_ATTRIBUTE).state_indices.tolist() == [1078, 1238]
 
 
+def test_short_tail_metadata_uses_physical_targets_in_worker_request_order(monkeypatch):
+    import pickle
+
+    from vllm_hcu.v1.mamba_checkpoint import (
+        TARGETS_ATTRIBUTE,
+        bind_checkpoint_requests,
+        checkpoint_step_scope,
+    )
+
+    builder = SimpleNamespace(
+        kv_cache_spec=SimpleNamespace(
+            num_prefill_checkpoint_blocks=1, block_size=3200,
+            prefill_checkpoint_alignment=64,
+        ),
+        layer_names=["gdn"],
+        vllm_config=SimpleNamespace(
+            cache_config=SimpleNamespace(prefix_match_unit=64),
+            speculative_config=SimpleNamespace(use_eagle_block_drop=lambda: True),
+        ),
+    )
+    common = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor([0, 2399, 2402, 4801]),
+        seq_lens_cpu_upper_bound=torch.tensor([59999, 100, 59999]),
+        block_table_tensor=torch.arange(3 * 20).view(3, 20),
+    )
+    output = SimpleNamespace()
+    setattr(output, TARGETS_ATTRIBUTE, {
+        "gdn": {"a": (71, 57600, 59999, 59904),
+                "b": (83, 57600, 59999, 59904)},
+        "ple": {"a": (91, 57600, 59999, 59904),
+                "b": (93, 57600, 59999, 59904)},
+    })
+    output = pickle.loads(pickle.dumps(output))
+    monkeypatch.setattr(
+        "vllm.utils.torch_utils.async_tensor_h2d",
+        lambda data, device, dtype: torch.tensor(data, device=device, dtype=dtype),
+    )
+    with checkpoint_step_scope(output):
+        # Decodes were reordered between the two prefills on the worker.
+        bind_checkpoint_requests(["b", "decode", "a"])
+        target = checkpoints.build_checkpoint(builder, common, [0, 2])
+        assert target.offsets_cpu == [2304, 2304]
+        assert target.state_indices.tolist() == [83, 71]
+        builder.layer_names = ["ple"]
+        target = checkpoints.build_checkpoint(builder, common, [0, 2])
+        assert target.state_indices.tolist() == [93, 91]
+        common.seq_lens_cpu_upper_bound[0] -= 1
+        with pytest.raises(RuntimeError, match="does not match worker query"):
+            checkpoints.build_checkpoint(builder, common, [0, 2])
+    assert checkpoints.build_checkpoint(builder, common, [0, 2]) is None
+
+
+def test_checkpoint_addresses_survive_scheduler_ipc_and_runner_local_replace():
+    import pickle
+    from dataclasses import replace
+
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    from vllm_hcu.v1.mamba_checkpoint import (
+        TARGETS_ATTRIBUTE,
+        checkpoint_runner_scope,
+        checkpoint_targets_for_builder,
+    )
+
+    output = SchedulerOutput.make_empty()
+    setattr(output, TARGETS_ATTRIBUTE, {"gdn": {"a": (71, 57600, 59999, 59904)}})
+    output = pickle.loads(pickle.dumps(output))
+    builder = SimpleNamespace(layer_names=["gdn"])
+    runner = SimpleNamespace(input_batch=SimpleNamespace(req_ids=["a", "b"]))
+
+    @checkpoint_runner_scope
+    def execute(self, scheduler_output):
+        # MRV1 can replace SchedulerOutput locally for ngram GPU proposals.
+        scheduler_output = replace(scheduler_output, num_scheduled_tokens={"a": 2399})
+        self.input_batch.req_ids[:] = ["b", "a"]
+        assert checkpoint_targets_for_builder(builder, [0, 1]) == [
+            None, (71, 57600, 59999, 59904)
+        ]
+        raise RuntimeError("synthetic execution failure")
+
+    with pytest.raises(RuntimeError, match="synthetic execution failure"):
+        execute(runner, output)
+    assert checkpoint_targets_for_builder(builder, [0, 1]) == [None, None]
+
+
 def test_gdn_checkpoint_context_is_reset_on_failure(monkeypatch):
     class Layer:
         conv_kernel_size = 4
@@ -173,12 +258,18 @@ def test_conv_checkpoint_rejects_weight_layout_as_history_length():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16])
-def test_triton_checkpoint_matches_stopped_forward_and_continuation(cache_dtype):
+@pytest.mark.parametrize("backend", ["triton", "hcu-aiter"])
+@pytest.mark.parametrize("length,offset", [(300, 128), (2399, 2304)])
+def test_checkpoint_matches_stopped_forward_and_continuation(
+    cache_dtype, backend, length, offset
+):
     from vllm.third_party.flash_linear_attention.ops.chunk import chunk_gated_delta_rule
 
     torch.manual_seed(42)
     device = "cuda"
-    length, offset, heads, head_dim = 300, 128, 2, 128
+    if backend == "hcu-aiter" and checkpoints.aiter_checkpoint_kernel() is None:
+        pytest.skip("native aiter checkpoint extension is not installed")
+    heads, head_dim = 2, 128
     query = torch.nn.functional.normalize(
         torch.randn(1, length, heads, head_dim, device=device), dim=-1
     ).bfloat16()
@@ -193,10 +284,10 @@ def test_triton_checkpoint_matches_stopped_forward_and_continuation(cache_dtype)
         torch.tensor([2], device=device, dtype=torch.int32), [offset],
     )
     starts = torch.tensor([0, length], dtype=torch.int32, device=device)
-    inputs = dict(q=query, k=key, v=value, g=gating, beta=beta)
+    inputs = {"q": query, "k": key, "v": value, "g": gating, "beta": beta}
     output, final = checkpoints.checkpoint_chunk(
         checkpoint=checkpoint, state=state, **inputs, initial_state=initial,
-        output_final_state=True, cu_seqlens=starts,
+        output_final_state=True, cu_seqlens=starts, checkpoint_backend=backend,
     )
     reference_output, reference_final = chunk_gated_delta_rule(
         **inputs, initial_state=initial, output_final_state=True, cu_seqlens=starts
@@ -231,11 +322,11 @@ def test_varlen_checkpoint_skips_invalid_rows_and_uses_relative_offsets():
         torch.randn(1, sum(lengths), 1, 128, device="cuda"), dim=-1
     ).bfloat16()
     key = torch.nn.functional.normalize(torch.randn_like(query.float()), dim=-1).bfloat16()
-    inputs = dict(
-        q=query, k=key, v=torch.randn(1, sum(lengths), 3, 128, device="cuda", dtype=torch.bfloat16),
-        g=torch.nn.functional.logsigmoid(torch.randn(1, sum(lengths), 3, device="cuda")),
-        beta=torch.rand(1, sum(lengths), 3, device="cuda"),
-    )
+    inputs = {
+        "q": query, "k": key, "v": torch.randn(1, sum(lengths), 3, 128, device="cuda", dtype=torch.bfloat16),
+        "g": torch.nn.functional.logsigmoid(torch.randn(1, sum(lengths), 3, device="cuda")),
+        "beta": torch.rand(1, sum(lengths), 3, device="cuda"),
+    }
     initial = torch.randn(3, 3, 128, 128, device="cuda") * 0.01
     state = torch.full((6, 3, 128, 128), 9.0, device="cuda")
     checkpoint = checkpoints.PrefillCheckpoint(
@@ -351,7 +442,10 @@ def test_cache_manager_reserves_and_reuses_checkpoint_for_both_groups(
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec,
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MambaSpec,
     )
     from vllm.v1.request import Request
 
@@ -418,10 +512,34 @@ def _restore_layer_patch(monkeypatch, module, layer_name, gdn=False):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize("transposed_weight", [False, True])
 def test_real_gdn_core_exports_both_states_and_resumes(monkeypatch, transposed_weight):
+    _check_real_gdn_core_exports(monkeypatch, transposed_weight)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("transposed_weight", [False, True])
+@pytest.mark.parametrize("backend", ["triton", "hcu-aiter"])
+def test_short_tail_gdn_core_preserves_input_and_checkpoint_continuation(
+    monkeypatch, transposed_weight, backend
+):
+    _check_real_gdn_core_exports(
+        monkeypatch, transposed_weight, length=2399, offset=2304, backend=backend
+    )
+
+
+def _check_real_gdn_core_exports(
+    monkeypatch, transposed_weight, length=300, offset=128, backend=None
+):
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
     from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+
+    from vllm_hcu.patch.worker.op_opt import _gdn_backend
     from vllm_hcu.patch.worker.op_opt._gdn_common import normalize_nn_conv_weight
+
+    if backend == "hcu-aiter" and checkpoints.aiter_checkpoint_kernel() is None:
+        pytest.skip("native aiter checkpoint extension is not installed")
+    if backend is not None:
+        monkeypatch.setattr(_gdn_backend, "_prefill_requested", backend)
 
     _restore_layer_patch(monkeypatch, gdn, "QwenGatedDeltaNetAttention", gdn=True)
     original_conv = gdn.causal_conv1d_fn
@@ -434,7 +552,7 @@ def test_real_gdn_core_exports_both_states_and_resumes(monkeypatch, transposed_w
     checkpoints.patch_gdn(gdn)
     monkeypatch.setenv("VLLM_HCU_MAMBA_PREFILL_CHECKPOINT", "1")
     torch.manual_seed(7)
-    length, offset, heads, dimension, window = 300, 128, 2, 128, 3
+    heads, dimension, window = 2, 128, 3
     channels = 3 * heads * dimension
     raw = torch.randn(length, channels, device="cuda", dtype=torch.bfloat16)
     gating_a = torch.randn(length, heads, device="cuda", dtype=torch.bfloat16)
@@ -505,23 +623,25 @@ def test_real_gdn_core_exports_both_states_and_resumes(monkeypatch, transposed_w
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize("fused", [False, True])
-def test_real_ple_dispatch_exports_history(monkeypatch, fused):
+@pytest.mark.parametrize("length,offset", [(300, 128), (2399, 2304)])
+def test_real_ple_dispatch_exports_history(monkeypatch, fused, length, offset):
     import subprocess
     import sys
 
     script = (
         "import runpy, sys, pytest; "
         "namespace = runpy.run_path(sys.argv[1]); "
-        "namespace['_check_real_ple_dispatch_history'](pytest.MonkeyPatch(), sys.argv[2] == 'True')"
+        "namespace['_check_real_ple_dispatch_history']("
+        "pytest.MonkeyPatch(), sys.argv[2] == 'True', int(sys.argv[3]), int(sys.argv[4]))"
     )
     result = subprocess.run(
-        [sys.executable, "-c", script, __file__, str(fused)],
-        capture_output=True, text=True, timeout=180,
+        [sys.executable, "-c", script, __file__, str(fused), str(length), str(offset)],
+        capture_output=True, text=True, timeout=180, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def _check_real_ple_dispatch_history(monkeypatch, fused):
+def _check_real_ple_dispatch_history(monkeypatch, fused, length, offset):
     import importlib
     import inspect
 
@@ -530,7 +650,7 @@ def _check_real_ple_dispatch_history(monkeypatch, fused):
     _restore_layer_patch(monkeypatch, module, "Qwen4ExpPLELayer")
     checkpoints.patch_ple(module)
     monkeypatch.setenv("VLLM_HCU_MAMBA_PREFILL_CHECKPOINT", "1")
-    length, offset, channels, dilation, width = 300, 128, 8, 2, 3
+    channels, dilation, width = 8, 2, 3
     window = (width - 1) * dilation
     layer = object.__new__(module.Qwen4ExpPLELayer)
     torch.nn.Module.__init__(layer)
@@ -553,7 +673,7 @@ def _check_real_ple_dispatch_history(monkeypatch, fused):
         torch.tensor([offset], device="cuda", dtype=torch.int32),
         torch.tensor([2], device="cuda", dtype=torch.int32), [offset],
     ))
-    arguments = dict(inputs=inputs, metadata=metadata, conv_state=state, conv_weights=weights)
+    arguments = {"inputs": inputs, "metadata": metadata, "conv_state": state, "conv_weights": weights}
     signature = inspect.signature(layer._short_conv_dilated_dispatch)
     if "residual" in signature.parameters:
         arguments.update(residual=torch.zeros_like(inputs), outer_residual=torch.zeros_like(inputs))

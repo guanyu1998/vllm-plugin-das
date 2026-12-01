@@ -5,18 +5,19 @@ from __future__ import annotations
 import functools
 import importlib
 import inspect
+import logging
 import os
 from contextvars import ContextVar
 from dataclasses import dataclass, field, make_dataclass, replace
 
 import torch
-
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
-
 
 CHECKPOINT_ATTRIBUTE = "_hcu_prefill_checkpoint"
 CAPABILITY_ATTRIBUTE = "_hcu_prefill_checkpoint_capability"
 _MARKER = "_hcu_prefill_checkpoint_applied"
+logger = init_logger("vllm.hcu.mamba_checkpoint")
 _ACTIVE_GDN: ContextVar[GDNCheckpointContext | None] = ContextVar(
     "hcu_gdn_prefill_checkpoint", default=None
 )
@@ -104,8 +105,12 @@ def checkpoint_positions(
         valid = is_mamba_prefill_checkpoint_valid(
             start, seq_len, position, hash_block_size, block_size, alignment
         )
+        column = (seq_len + block_size - 1) // block_size - 2
+        # Without an explicit physical target only the legacy table slot is
+        # available. Never infer a writable address from an earlier column.
+        valid = valid and column >= start // block_size
         offsets.append(position - start if valid else 0)
-        columns.append((seq_len + block_size - 1) // block_size - 2 if valid else -1)
+        columns.append(column if valid else -1)
     return offsets, columns
 
 
@@ -127,8 +132,33 @@ def build_checkpoint(builder, common, rows) -> PrefillCheckpoint | None:
         spec.prefill_checkpoint_alignment,
         speculative is not None and speculative.use_eagle_block_drop(),
     )
+    from vllm_hcu.v1.mamba_checkpoint import checkpoint_targets_for_builder
+
+    targets = checkpoint_targets_for_builder(builder, rows)
+    for i, (row, target) in enumerate(zip(rows, targets)):
+        if target is None:
+            continue
+        _, start, end, position = target
+        if int(seq_lens[row]) != end or query_lens[row] != end - start:
+            raise RuntimeError("Checkpoint address does not match worker query")
+        if not start < position < end:
+            raise RuntimeError("Checkpoint position is outside the worker query")
+        offsets[i] = position - start
+        # Read a harmless column below, then replace it with the actual slot.
+        columns[i] = -1
     if not any(offsets):
         return None
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "Mamba checkpoint metadata: layers=%s starts=%s ends=%s "
+            "offsets=%s columns=%s targets=%s",
+            getattr(builder, "layer_names", ()),
+            [int(seq_lens[row]) - query_lens[row] for row in rows],
+            [int(seq_lens[row]) for row in rows],
+            offsets,
+            columns,
+            targets,
+        )
     from vllm.utils.torch_utils import async_tensor_h2d
     from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -137,6 +167,12 @@ def build_checkpoint(builder, common, rows) -> PrefillCheckpoint | None:
     col_tensor = async_tensor_h2d(columns, device=device, dtype=torch.int64)
     indices = common.block_table_tensor[row_tensor, col_tensor.clamp_min(0)]
     indices = torch.where(col_tensor >= 0, indices, NULL_BLOCK_ID)
+    if any(target is not None for target in targets):
+        physical = async_tensor_h2d(
+            [target[0] if target is not None else NULL_BLOCK_ID for target in targets],
+            device=device, dtype=indices.dtype,
+        )
+        indices = torch.where(physical != NULL_BLOCK_ID, physical, indices)
     return PrefillCheckpoint(
         async_tensor_h2d(offsets, device=device, dtype=torch.int32),
         indices,
@@ -302,6 +338,7 @@ def checkpoint_chunk(*, checkpoint, state, q, k, v, g, beta,
                      use_qk_l2norm_in_kernel=False, core_attn_out=None, scale=None,
                      checkpoint_backend="triton"):
     from vllm.third_party.flash_linear_attention.ops import chunk as chunk_ops
+
     from vllm_hcu.model_executor.layers.fla_prefill_checkpoint import (
         chunk_gated_delta_rule_fwd_h,
     )

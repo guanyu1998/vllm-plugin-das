@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-import json
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -17,7 +17,6 @@ import vllm_hcu.patch.platform as platform_dispatcher
 from vllm_hcu.patch.platform import platform_framework_callback_names
 from vllm_hcu.patch.platform.core_fix import platform_core_callback_names
 from vllm_hcu.patch.platform.framework_opt import patch_aiter_custom_all_reduce
-
 
 REPO = Path(__file__).resolve().parents[2]
 _target_root_override = os.environ.get("VLLM_TARGET_ROOT")
@@ -134,8 +133,10 @@ def test_platform_framework_inventory_is_explicit_and_dependency_ordered():
         ),
         (
             "platform.framework_opt.hcu_mooncake_connector",
-            "vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake."
-            "mooncake_connector",
+            (
+                "vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake."
+                "mooncake_connector"
+            ),
         ),
         (
             "platform.framework_opt.kv_connector_factory",
@@ -166,7 +167,15 @@ def test_platform_framework_inventory_is_explicit_and_dependency_ordered():
             "vllm.v1.kv_cache_interface",
         ),
         (
+            "platform.framework_opt.mamba.checkpoint_interface",
+            "vllm.v1.kv_cache_interface",
+        ),
+        (
             "platform.framework_opt.pcp_single_type_kv_cache_manager",
+            "vllm.v1.core.single_type_kv_cache_manager",
+        ),
+        (
+            "platform.framework_opt.mamba.checkpoint_cache",
             "vllm.v1.core.single_type_kv_cache_manager",
         ),
         (
@@ -190,6 +199,10 @@ def test_platform_framework_inventory_is_explicit_and_dependency_ordered():
             "vllm.v1.core.kv_cache_coordinator",
         ),
         (
+            "platform.framework_opt.mamba.checkpoint_scheduler",
+            "vllm.v1.core.sched.scheduler",
+        ),
+        (
             "platform.framework_opt.hcu_scheduler",
             "vllm.v1.core.sched.scheduler",
         ),
@@ -198,6 +211,10 @@ def test_platform_framework_inventory_is_explicit_and_dependency_ordered():
         (
             "platform.framework_opt.output_processor_ttft",
             "vllm.v1.engine.output_processor",
+        ),
+        (
+            "platform.framework_opt.completion_first_token",
+            "vllm.entrypoints.openai.completion.serving",
         ),
         (
             "platform.framework_opt.hcu_multiproc_executor",
@@ -423,9 +440,9 @@ def test_apply_platform_patches_is_idempotent_narrow_and_reported():
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout.strip().splitlines()[-1])
     assert payload == {
-        "count": 72,
+        "count": 76,
         "replacements": 20,
-        "callbacks": 52,
+        "callbacks": 56,
         "failed": [],
         "builtins_same": True,
         "role": "Main",
