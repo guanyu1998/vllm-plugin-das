@@ -75,6 +75,26 @@ P/D 一致，且不要配置默认字符串 stop 或自定义有状态 logits pr
 不会自动改为 CUDA graph decode。D 的服务端 TTFT 指标此时对应客户端第二个
 token，应使用客户端 TTFT、首二 token 间隔和端到端耗时评估。
 
+## 空文本首 token 与压测计时
+
+P 的首个 SSE 包始终携带顶层标记，例如
+`"hcu_first_token":{"version":1,"token_id":248046,"prompt_tokens":250000}`。
+它表示实际生成的首 token 已到达客户端，即使 `choices[0].text` 为空也成立。
+特殊 token 被 `skip_special_tokens` 隐藏、UTF-8 字符尚未拼完整时都可能出现空文本。
+标记只含一个 token ID 和 prompt 长度，不要求开启 `return_token_ids`，不会因此
+返回整条长 prompt 的 token ID 数组；D 的内部交接确认仍由 proxy 校验后移除。
+
+开发目录 `6p1d/mass2` 与 `1p1d/mass2` 的客户端按有效标记、非空生成
+`token_ids` 或非空文本记录现有 `*_ttft_ms`，SLA 仍使用这些字段。另新增
+`mean/median/p90/p95/p99_text_ttft_ms`，表示首个非空文本的到达时间。
+`text_ttft_requests` 是成功请求中实际观察到非空文本的数量；完全没有可见文本时，
+对应 JSON 指标为 null、CSV 为空，不将它误写为 0 ms。
+
+心跳、usage、role/control 包不会启动 TTFT。旧服务无标记且文本为空时仍无法
+确定实际首 token 到达时间，只保留原来单 token warmup 的 usage 兜底。
+P 到 D 的等待仍计入首二 stream 事件间隔和 TPOT。此次计时修复需重启 proxy，
+使用更新后的压测脚本重新测试；无需为这个 SSE 标记改动重启 P/D。
+
 ## 验证
 
 ```bash
@@ -106,3 +126,9 @@ VLLM_SOURCE_ROOT=/usr/local/lib/python3.12/site-packages \
 真实调度器回调复现 `scheduler.py:3025` 的同一断言；修复后上述五个测试文件
 合计 266 项通过。覆盖空 block 通知的成功/失败、完整本地命中，以及真实 KV
 接收在正常/取消请求下的多 peer 完成回报。该修复尚未重启实例做真机压测。
+
+2026-12-02 空文本计时修复：首 token 专项 31 项通过；开发目录
+`6p1d/mass2/test_prefix_cache_benchmark.py` 同时验证两份压测客户端，42 项通过。
+回放覆盖 P 在 1 秒返回空文本 token、D 在 5 秒返回文本时，TTFT 为 1 秒、
+text TTFT 为 5 秒；另覆盖控制包排除、空文本终止、分片/末行解析和 D 流内错误。
+这些是 CPU/mock 回归，尚未重启 proxy 或重跑模型压测。

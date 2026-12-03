@@ -208,6 +208,14 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
             first_choice.update(prompt_token_ids=prompt, token_ids=[token_id])
         options = data.get("stream_options") or {}
         chunk = dict(identity, object="text_completion", choices=[first_choice])
+        # Detokenization can hide a sampled special token or buffer a partial
+        # UTF-8 character. Identify the generated token without requiring clients
+        # to request (and receive) the entire prompt's token IDs.
+        chunk[FIRST_TOKEN_KEY] = {
+            "version": FIRST_TOKEN_VERSION,
+            "token_id": token_id,
+            "prompt_tokens": len(prompt),
+        }
         if options.get("include_usage") and options.get("continuous_usage_stats"):
             chunk["usage"] = result["usage"]
         yield _sse(chunk)

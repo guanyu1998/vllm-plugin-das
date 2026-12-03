@@ -362,7 +362,11 @@ def _decode_chunks():
     )
 
 
-def test_proxy_first_token_precedes_any_decoder_io_and_usage_includes_seed():
+@pytest.mark.parametrize("first_text", ["A", ""])
+@pytest.mark.parametrize("return_token_ids", [False, True])
+def test_proxy_first_token_precedes_any_decoder_io_and_usage_includes_seed(
+    first_text, return_token_ids
+):
     async def run():
         calls = []
 
@@ -371,7 +375,9 @@ def test_proxy_first_token_precedes_any_decoder_io_and_usage_includes_seed():
             calls.append((req.url.host, body))
             if req.url.host == "p":
                 assert body["max_tokens"] == 1 and body["stream"] is False
-                return httpx.Response(200, json=_prefill_result())
+                result = _prefill_result()
+                result["choices"][0]["text"] = first_text
+                return httpx.Response(200, json=result)
             assert body["max_tokens"] == 2
             assert body["prompt"] == [0, 2, 0]
             assert body["kv_transfer_params"][FIRST_TOKEN_KEY]["token_id"] == 1
@@ -406,13 +412,20 @@ def test_proxy_first_token_precedes_any_decoder_io_and_usage_includes_seed():
                     "prompt": "test",
                     "stream": True,
                     "max_tokens": 2,
-                    "return_token_ids": True,
+                    "return_token_ids": return_token_ids,
                     "stream_options": {"include_usage": True},
                 },
                 "test",
             )
             first = json.loads((await anext(gen))[6:])
-            assert first["choices"][0]["text"] == "A"
+            assert first["choices"][0]["text"] == first_text
+            assert first[FIRST_TOKEN_KEY] == {
+                "version": 1,
+                "token_id": 1,
+                "prompt_tokens": 3,
+            }
+            assert ("prompt_token_ids" in first["choices"][0]) is return_token_ids
+            assert ("token_ids" in first["choices"][0]) is return_token_ids
             assert first["choices"][0]["finish_reason"] is None
             assert [host for host, _ in calls] == ["p"]
             rest = [chunk async for chunk in gen]
@@ -479,6 +492,8 @@ def test_terminal_first_token_skips_decode_and_releases_when_needed(
             assert json.loads(chunks[0][6:])["choices"][0]["finish_reason"] == (
                 "stop" if terminal else "length"
             )
+            assert json.loads(chunks[0][6:])[FIRST_TOKEN_KEY]["token_id"] == 1
+            assert FIRST_TOKEN_KEY not in json.loads(chunks[1][6:])
             assert json.loads(chunks[1][6:])["usage"]["completion_tokens"] == 1
             assert chunks[2] == "data: [DONE]\n\n"
             await asyncio.gather(*bridge._cleanup_tasks)
