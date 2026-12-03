@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     VLLM_HCU_USE_CUSTOM_OPS : bool = False
     VLLM_HCU_GLM53_ROUTER_GEMV: bool = True
     VLLM_HCU_QSA_BACKEND: str = "cutlass"
+    VLLM_HCU_QSA_FUSED_SELECT: bool = False
     VLLM_HCU_USE_CUSTOM_SILU_AND_MUL : bool = False
     VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM : bool = False
     VLLM_HCU_USE_SKIP_WEIGHT_DEBUG : bool = False
@@ -393,6 +394,9 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     # cache dtype and uses its dedicated reader/writer independently.
     "VLLM_HCU_QSA_BACKEND":
     lambda: os.environ.get("VLLM_HCU_QSA_BACKEND", "cutlass").strip().lower(),
+    # Opt in to FlashAttention's combined QSA score, TopK and index expansion.
+    "VLLM_HCU_QSA_FUSED_SELECT":
+    lambda: _environment_flag(os.environ.get("VLLM_HCU_QSA_FUSED_SELECT", "False")),
     # If set, control hcu custom silu and mul op
     "VLLM_HCU_USE_CUSTOM_SILU_AND_MUL":
     lambda: (os.environ.get("VLLM_HCU_USE_CUSTOM_SILU_AND_MUL", "True").lower() in

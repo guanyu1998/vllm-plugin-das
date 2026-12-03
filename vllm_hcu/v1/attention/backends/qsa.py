@@ -41,26 +41,40 @@ _legacy_qsa_cutlass_warning_emitted = False
 
 @dataclass(frozen=True, slots=True)
 class QSAKernelBackend:
-    """The two compute entry points required by QSA."""
+    """QSA score and reader, with an optional complete token selector."""
 
     name: QSAKernelName
     mqa_paged_score: Callable[..., Any]
     sparse_gqa_paged_attn: Callable[..., Any]
+    paged_select: Callable[..., Any] | None = None
+
+
+@lru_cache(maxsize=1)
+def _load_flash_qsa_reader() -> Callable[..., Any]:
+    try:
+        from flash_attn import sparse_gqa_paged_attn_func
+    except Exception as exc:
+        raise RuntimeError("QSA requires FlashAttention's sparse paged reader") from exc
+    if not callable(sparse_gqa_paged_attn_func):
+        raise RuntimeError("FlashAttention QSA reader is not callable")
+    return sparse_gqa_paged_attn_func
 
 
 @lru_cache(maxsize=1)
 def _load_flash_qsa_kernels() -> tuple[Callable[..., Any], Callable[..., Any]]:
-    """Load the optional flash_attn QSA entry points once per worker."""
+    """Load the legacy score and reader for the original QSA selection path."""
 
     try:
-        from flash_attn import (
-            mqa_paged_score_func,
-            sparse_gqa_paged_attn_func,
-        )
+        import flash_attn
+        sparse_gqa_paged_attn_func = _load_flash_qsa_reader()
+        mqa_paged_score_func = getattr(flash_attn, "mqa_paged_score_func", None)
+        if mqa_paged_score_func is None:
+            from flash_attn.flash_attn_interface import _mqa_paged_score_func
+
+            mqa_paged_score_func = _mqa_paged_score_func
     except Exception as exc:
         raise RuntimeError(
-            "QSA FlashAttention requires flash_attn's "
-            "mqa_paged_score_func and sparse_gqa_paged_attn_func"
+            "QSA FlashAttention requires the paged score and sparse reader"
         ) from exc
 
     if not callable(mqa_paged_score_func) or not callable(
@@ -69,7 +83,38 @@ def _load_flash_qsa_kernels() -> tuple[Callable[..., Any], Callable[..., Any]]:
         raise RuntimeError(
             "flash_attn QSA entry points are not callable"
         )
+    logger.info("QSA legacy selection selected: FA score + framework TopK/expansion")
     return mqa_paged_score_func, sparse_gqa_paged_attn_func
+
+
+@lru_cache(maxsize=1)
+def load_flash_qsa_paged_selector() -> Callable[..., Any]:
+    """Require both Python and native symbols for the opt-in QSA selector."""
+
+    try:
+        from flash_attn import qsa_paged_select_tokens_func
+        from flash_attn.flash_attn_interface import flash_attn_cuda
+    except Exception as exc:
+        raise RuntimeError(
+            "VLLM_HCU_QSA_FUSED_SELECT requires a matching flash_attn wheel"
+        ) from exc
+    native = getattr(flash_attn_cuda, "qsa_paged_select_tokens", None)
+    if not callable(qsa_paged_select_tokens_func) or not callable(native):
+        raise RuntimeError(
+            "VLLM_HCU_QSA_FUSED_SELECT requires the FA Python and native selector"
+        )
+    try:
+        inspect.signature(qsa_paged_select_tokens_func).bind(
+            None, None, None, None, None, None,
+            token_topk=2048, compress_ratio=4, max_seq_len=None, out=None,
+        )
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            "FlashAttention QSA selector has incompatible signature; "
+            "install a matching flash_attn wheel"
+        ) from exc
+    logger.info("QSA fused paged selector selected: flash_attn")
+    return qsa_paged_select_tokens_func
 
 
 @lru_cache(maxsize=1)
@@ -112,6 +157,14 @@ def _resolve_qsa_backend() -> QSAKernelName:
     """Resolve the configured QSA backend, including the master gate."""
 
     _warn_legacy_qsa_cutlass_env()
+    if henvs.VLLM_HCU_QSA_FUSED_SELECT and (
+        not henvs.VLLM_HCU_USE_CUSTOM_OPS
+        or henvs.VLLM_HCU_QSA_BACKEND != QSA_BACKEND_CUTLASS
+    ):
+        raise ValueError(
+            "VLLM_HCU_QSA_FUSED_SELECT=1 requires "
+            "VLLM_HCU_USE_CUSTOM_OPS=1 and VLLM_HCU_QSA_BACKEND=cutlass"
+        )
     if not henvs.VLLM_HCU_USE_CUSTOM_OPS:
         return QSA_BACKEND_TRITON
 
@@ -289,7 +342,8 @@ def get_qsa_kernel_backend(
 
     QSA selection is independent of the generic FLASH_ATTN backend mode. The
     global custom-op switch remains the master gate. Optional backend loading
-    failures warn and fall back to the official Triton implementation.
+    failures warn and fall back to the official Triton implementation. An
+    explicit fused-selector request fails on incompatible settings or symbols.
     """
 
     backend = _resolve_qsa_backend()
@@ -299,6 +353,16 @@ def get_qsa_kernel_backend(
     )
     if backend == QSA_BACKEND_TRITON:
         return triton_backend
+
+    if backend == QSA_BACKEND_CUTLASS and henvs.VLLM_HCU_QSA_FUSED_SELECT:
+        return QSAKernelBackend(
+            name=backend,
+            # Standalone score calls retain their original contract. Normal
+            # fused selection bypasses the standalone score entry point.
+            mqa_paged_score=triton_mqa_paged,
+            sparse_gqa_paged_attn=_load_flash_qsa_reader(),
+            paged_select=load_flash_qsa_paged_selector(),
+        )
 
     selected = _load_selected_qsa_backend(backend)
     if selected is None:
@@ -318,4 +382,5 @@ __all__ = [
     "QSAKernelBackend",
     "get_qsa_fp8_reader",
     "get_qsa_kernel_backend",
+    "load_flash_qsa_paged_selector",
 ]
