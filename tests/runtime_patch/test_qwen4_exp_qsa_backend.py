@@ -27,6 +27,42 @@ def _triton_sparse(*args, **kwargs):
     return "triton-sparse"
 
 
+def _original_select(
+    q,
+    k_cache,
+    page_table,
+    token_to_req,
+    query_positions,
+    sequence_lengths,
+    token_topk,
+    compress_ratio,
+    out=None,
+):
+    del (
+        q, k_cache, page_table, token_to_req, query_positions,
+        sequence_lengths, token_topk, compress_ratio, out,
+    )
+    return "original-select"
+
+
+def _selection_module():
+    module = ModuleType(qsa_patch.TARGET_MODULE)
+
+    def mqa(q, k_cache, page_table, token_to_req, query_positions,
+            sequence_lengths, compress_ratio, num_columns=None,
+            score_scale=None):
+        return None
+
+    def sparse(q, k_cache, v_cache, logical_indices, block_table,
+               token_to_req, out=None):
+        return None
+
+    module.qsa_mqa_paged = mqa
+    module.qsa_sparse_paged_attention = sparse
+    module.qsa_select_paged_tokens = _original_select
+    return module
+
+
 def _backend(monkeypatch: pytest.MonkeyPatch):
     return qsa.get_qsa_kernel_backend(
         triton_mqa_paged=_triton_mqa,
@@ -36,6 +72,7 @@ def _backend(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture(autouse=True)
 def _reset_qsa_environment(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("VLLM_HCU_QSA_FUSED_SELECT", raising=False)
     monkeypatch.setattr(qsa, "_legacy_qsa_cutlass_warning_emitted", False)
     for name in hcu_envs.hcu_vllm_environment_variables:
         hcu_envs.__dict__.pop(name, None)
@@ -312,6 +349,7 @@ def test_qsa_backend_environment_definition_replaces_legacy_definition(
         hcu_envs.__dict__.pop(name, None)
 
     assert hcu_envs.VLLM_HCU_QSA_BACKEND == "cutlass"
+    assert hcu_envs.VLLM_HCU_QSA_FUSED_SELECT is False
     assert "VLLM_HCU_QSA_BACKEND" in hcu_envs.hcu_vllm_environment_variables
     assert "VLLM_HCU_USE_QSA_CUTLASS" not in hcu_envs.hcu_vllm_environment_variables
 
@@ -321,6 +359,7 @@ def test_qsa_runtime_patch_targets_backend_dispatcher_entry_points():
     assert qsa_patch.TARGETS == (
         "vllm.models.qwen4_exp.amd.ops.qsa.qsa_mqa_paged",
         "vllm.models.qwen4_exp.amd.ops.qsa.qsa_sparse_paged_attention",
+        "vllm.models.qwen4_exp.amd.ops.qsa.qsa_select_paged_tokens",
     )
 
 
@@ -369,6 +408,7 @@ def test_qsa_runtime_patch_delegates_both_compute_entry_points(
     selected_sparse = lambda *args, **kwargs: "selected-sparse"
     module.qsa_mqa_paged = original_mqa
     module.qsa_sparse_paged_attention = original_sparse
+    module.qsa_select_paged_tokens = _original_select
 
     def fake_backend(**kwargs):
         assert kwargs["triton_mqa_paged"] is original_mqa
@@ -387,6 +427,176 @@ def test_qsa_runtime_patch_delegates_both_compute_entry_points(
         "selected-sparse"
     )
     assert qsa_patch.apply_to_module(module) is False
+
+
+@pytest.mark.parametrize("layout", ["contiguous", "strided", "none"])
+def test_qsa_fused_selector_is_opt_in_and_writes_reader_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+    layout: str,
+):
+    module = _selection_module()
+    assert qsa_patch.apply_to_module(module)
+
+    q = torch.empty((2, 4, 16))
+    out = torch.empty((2, 11), dtype=torch.int32)
+    if layout == "strided":
+        out = torch.empty((2, 22), dtype=torch.int32)[:, ::2]
+    elif layout == "none":
+        out = None
+    args = (q, None, None, None, None, None, 8, 4)
+    assert module.qsa_select_paged_tokens(*args, out) == "original-select"
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_QSA_BACKEND", "cutlass")
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_SELECT", "1")
+    seen = {}
+
+    def fused(*args, **kwargs):
+        seen.update(kwargs)
+        result = kwargs["out"]
+        if result is None:
+            result = torch.empty((2, 11), dtype=torch.int32)
+        result.fill_(7)
+        return result
+
+    monkeypatch.setattr(
+        qsa_patch, "get_qsa_kernel_backend",
+        lambda **kwargs: qsa.QSAKernelBackend(
+            "cutlass", _triton_mqa, _triton_sparse, paged_select=fused,
+        ),
+    )
+    result = module.qsa_select_paged_tokens(*args, out)
+    if out is not None:
+        assert result is out
+    assert torch.all(result == 7)
+    assert seen["token_topk"] == 8
+    assert seen["compress_ratio"] == 4
+    assert seen["max_seq_len"] is None
+    assert seen["out"] is (out if layout == "contiguous" else None)
+
+
+def test_qsa_fused_selector_missing_symbol_fails_explicitly(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    module = _selection_module()
+    assert qsa_patch.apply_to_module(module)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_QSA_BACKEND", "cutlass")
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_SELECT", "1")
+    monkeypatch.setattr(qsa, "_load_flash_qsa_reader", lambda: _triton_sparse)
+
+    def missing():
+        raise RuntimeError("FA native selector missing")
+
+    monkeypatch.setattr(qsa, "load_flash_qsa_paged_selector", missing)
+    with pytest.raises(RuntimeError, match="FA native selector missing"):
+        module.qsa_select_paged_tokens(None, None, None, None, None, None, 8, 4)
+
+
+@pytest.mark.parametrize("master,backend", [("0", "cutlass"), ("1", "triton"),
+                                         ("1", "boltops")])
+def test_fused_selector_rejects_conflicting_controls(monkeypatch, master, backend):
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_SELECT", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setenv("VLLM_HCU_QSA_BACKEND", backend)
+    module = _selection_module()
+    qsa_patch.apply_to_module(module)
+    with pytest.raises(ValueError, match="VLLM_HCU_QSA_FUSED_SELECT=1 requires"):
+        module.qsa_select_paged_tokens(None, None, None, None, None, None, 8, 4)
+
+
+def test_fused_backend_needs_no_legacy_mqa_symbol(monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_SELECT", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_QSA_BACKEND", "cutlass")
+    package = ModuleType("flash_attn")
+    selector = lambda *args, **kwargs: "selected"
+    package.qsa_paged_select_tokens_func = selector
+    package.sparse_gqa_paged_attn_func = _triton_sparse
+    interface = ModuleType("flash_attn.flash_attn_interface")
+    interface.flash_attn_cuda = SimpleNamespace(qsa_paged_select_tokens=selector)
+    monkeypatch.setitem(sys.modules, "flash_attn", package)
+    monkeypatch.setitem(sys.modules, "flash_attn.flash_attn_interface", interface)
+    qsa._load_flash_qsa_reader.cache_clear()
+    qsa.load_flash_qsa_paged_selector.cache_clear()
+    try:
+        backend = _backend(monkeypatch)
+        assert backend.paged_select is selector
+        assert backend.sparse_gqa_paged_attn is _triton_sparse
+    finally:
+        qsa._load_flash_qsa_reader.cache_clear()
+        qsa.load_flash_qsa_paged_selector.cache_clear()
+
+
+@pytest.mark.parametrize("public_score", [True, False])
+def test_legacy_cutlass_accepts_public_or_private_mqa(monkeypatch, public_score):
+    package = ModuleType("flash_attn")
+    package.sparse_gqa_paged_attn_func = _triton_sparse
+    interface = ModuleType("flash_attn.flash_attn_interface")
+    if public_score:
+        package.mqa_paged_score_func = _triton_mqa
+    else:
+        interface._mqa_paged_score_func = _triton_mqa
+    monkeypatch.setitem(sys.modules, "flash_attn", package)
+    monkeypatch.setitem(sys.modules, "flash_attn.flash_attn_interface", interface)
+    qsa._load_flash_qsa_reader.cache_clear()
+    qsa._load_flash_qsa_kernels.cache_clear()
+    try:
+        score, reader = qsa._load_flash_qsa_kernels()
+        assert score is _triton_mqa
+        assert reader is _triton_sparse
+    finally:
+        qsa._load_flash_qsa_reader.cache_clear()
+        qsa._load_flash_qsa_kernels.cache_clear()
+
+
+@pytest.mark.parametrize("problem", ["native", "signature"])
+def test_fused_loader_rejects_mismatched_wheel(monkeypatch, problem):
+    package = ModuleType("flash_attn")
+
+    def old_selector(q, k):
+        return None
+
+    package.qsa_paged_select_tokens_func = (
+        old_selector if problem == "signature" else lambda *args, **kwargs: None
+    )
+    interface = ModuleType("flash_attn.flash_attn_interface")
+    interface.flash_attn_cuda = SimpleNamespace(
+        qsa_paged_select_tokens=None if problem == "native" else old_selector,
+    )
+    monkeypatch.setitem(sys.modules, "flash_attn", package)
+    monkeypatch.setitem(sys.modules, "flash_attn.flash_attn_interface", interface)
+    qsa.load_flash_qsa_paged_selector.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="native selector|incompatible signature"):
+            qsa.load_flash_qsa_paged_selector()
+    finally:
+        qsa.load_flash_qsa_paged_selector.cache_clear()
+
+
+@pytest.mark.parametrize("bad_out", [
+    torch.empty((2, 11), dtype=torch.float32),
+    torch.empty((1, 11), dtype=torch.int32),
+    torch.empty((2, 11), dtype=torch.int32, device="meta"),
+])
+def test_fused_selector_rejects_invalid_reader_buffer(monkeypatch, bad_out):
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_SELECT", "1")
+
+    def fused(*args, **kwargs):
+        pytest.fail("invalid output buffer must be rejected before FA executes")
+
+    monkeypatch.setattr(
+        qsa_patch, "get_qsa_kernel_backend",
+        lambda **kwargs: qsa.QSAKernelBackend(
+            "cutlass", _triton_mqa, _triton_sparse, paged_select=fused,
+        ),
+    )
+    module = _selection_module()
+    qsa_patch.apply_to_module(module)
+    with pytest.raises(ValueError, match="selection out must be"):
+        module.qsa_select_paged_tokens(
+            torch.empty((2, 4, 16)), None, None, None, None, None, 8, 4, bad_out,
+        )
 
 
 @pytest.mark.parametrize(
@@ -467,6 +677,7 @@ def test_query_positions_dtype_depends_on_qsa_backend(
 
     module.qsa_mqa_paged = original_mqa
     module.qsa_sparse_paged_attention = original_sparse
+    module.qsa_select_paged_tokens = _original_select
     monkeypatch.setattr(
         qsa_patch,
         "get_qsa_kernel_backend",
@@ -589,6 +800,7 @@ def test_qsa_runtime_patch_narrows_metadata_for_boltops(
 
     module.qsa_mqa_paged = original_mqa
     module.qsa_sparse_paged_attention = original_sparse
+    module.qsa_select_paged_tokens = _original_select
 
     monkeypatch.setattr(
         qsa_patch,

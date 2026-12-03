@@ -2,11 +2,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Route Qwen4Exp QSA wrappers through the QSA-specific kernel dispatcher.
 
-The official QSA module owns metadata construction, cache views, top-k
-selection, and index expansion. This adapter only replaces the two audited
-compute wrappers; the dispatcher selects Triton, FlashAttention (``cutlass``),
-or BoltOPs (``boltops``). QSA is deliberately not added to vLLM's global
-``AttentionBackendEnum``.
+The official QSA module owns metadata construction and cache views. This
+adapter dispatches its score, selector and reader entry points. The fused
+FlashAttention selector is enabled separately for profiling.
 """
 
 from __future__ import annotations
@@ -16,6 +14,9 @@ from types import ModuleType
 
 import torch
 
+import vllm_hcu.platforms.envs as henvs
+from vllm_hcu.v1.attention.backends.qsa import get_qsa_kernel_backend
+
 from ._common import (
     PatchCompatibilityError,
     already_applied,
@@ -23,15 +24,13 @@ from ._common import (
     require_callable,
     require_exact_signature,
 )
-from vllm_hcu.v1.attention.backends.qsa import (
-    get_qsa_kernel_backend,
-)
 
 TARGET_MODULE = "vllm.models.qwen4_exp.amd.ops.qsa"
 PATCH_ID = "worker.op_opt.qwen4_exp.qsa.backend"
 TARGETS = (
     f"{TARGET_MODULE}.qsa_mqa_paged",
     f"{TARGET_MODULE}.qsa_sparse_paged_attention",
+    f"{TARGET_MODULE}.qsa_select_paged_tokens",
 )
 _MARKER = "_vllm_hcu_qwen4_exp_qsa_backend_applied"
 _WRAPPER = "_vllm_hcu_qsa_backend_wrapper"
@@ -42,6 +41,7 @@ def apply_to_module(module: ModuleType) -> bool:
     wrapped = (
         (qsa, "qsa_mqa_paged", TARGETS[0], _WRAPPER),
         (qsa, "qsa_sparse_paged_attention", TARGETS[1], _WRAPPER),
+        (qsa, "qsa_select_paged_tokens", TARGETS[2], _WRAPPER),
     )
     if already_applied(qsa, _MARKER, wrapped):
         return False
@@ -76,6 +76,23 @@ def apply_to_module(module: ModuleType) -> bool:
             "logical_indices",
             "block_table",
             "token_to_req",
+            "out",
+        ),
+        defaults={"out": None},
+    )
+    original_select = require_callable(qsa, "qsa_select_paged_tokens", TARGETS[2])
+    require_exact_signature(
+        original_select,
+        TARGETS[2],
+        positional=(
+            "q",
+            "k_cache",
+            "page_table",
+            "token_to_req",
+            "query_positions",
+            "sequence_lengths",
+            "token_topk",
+            "compress_ratio",
             "out",
         ),
         defaults={"out": None},
@@ -146,8 +163,57 @@ def apply_to_module(module: ModuleType) -> bool:
             out=out,
         )
 
+    @functools.wraps(original_select)
+    def hcu_select_paged_tokens(
+        q,
+        k_cache,
+        page_table,
+        token_to_req,
+        query_positions,
+        sequence_lengths,
+        token_topk,
+        compress_ratio,
+        out=None,
+    ):
+        if not henvs.VLLM_HCU_QSA_FUSED_SELECT:
+            return original_select(
+                q, k_cache, page_table, token_to_req, query_positions,
+                sequence_lengths, token_topk, compress_ratio, out,
+            )
+
+        backend = get_qsa_kernel_backend(
+            triton_mqa_paged=original_mqa,
+            triton_sparse_gqa_paged_attn=original_sparse,
+        )
+        select = backend.paged_select
+        if select is None:
+            raise RuntimeError(
+                "VLLM_HCU_QSA_FUSED_SELECT requires the CUTLASS QSA backend"
+            )
+        if out is not None and (
+            out.device != q.device
+            or out.dtype != torch.int32
+            or out.shape != (q.shape[0], token_topk + compress_ratio - 1)
+        ):
+            raise ValueError("QSA selection out must be same-device int32 [M, K+C-1]")
+        direct_out = out is not None and out.is_contiguous()
+        indices = select(
+            q, k_cache, page_table, token_to_req, query_positions,
+            sequence_lengths,
+            token_topk=token_topk,
+            compress_ratio=compress_ratio,
+            max_seq_len=None,
+            out=out if direct_out else None,
+        )
+        if out is not None:
+            if indices is not out:
+                out.copy_(indices)
+            return out
+        return indices
+
     setattr(hcu_mqa_paged, _WRAPPER, True)
     setattr(hcu_sparse_paged_attention, _WRAPPER, True)
+    setattr(hcu_select_paged_tokens, _WRAPPER, True)
     setattr(qsa, "_vllm_hcu_original_qsa_mqa_paged", original_mqa)
     setattr(
         qsa,
@@ -156,6 +222,7 @@ def apply_to_module(module: ModuleType) -> bool:
     )
     setattr(qsa, "qsa_mqa_paged", hcu_mqa_paged)
     setattr(qsa, "qsa_sparse_paged_attention", hcu_sparse_paged_attention)
+    setattr(qsa, "qsa_select_paged_tokens", hcu_select_paged_tokens)
     setattr(qsa, _MARKER, True)
     return True
 
