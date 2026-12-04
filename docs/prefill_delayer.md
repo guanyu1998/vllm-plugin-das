@@ -11,8 +11,9 @@ export VLLM_HCU_PREFILL_DELAYER_TRACE_DIR=/path/to/decisions
 ```
 
 受总开关 `VLLM_HCU_USE_CUSTOM_OPS` 控制。D 端与 `kv_both` 不启用。
-支持 V2 runner、P-only、DP > 1、AgRs EP、TP/PP/PCP/DCP = 1、
-关闭 DBO/EPLB、`prefill_schedule_interval=1` 的配置。
+支持 V2 runner、P-only、DP > 1、启用 EP、TP/PP/PCP/DCP = 1、
+关闭 DBO/EPLB、`prefill_schedule_interval=1` 的配置。EP 后端可使用
+`allgather_reducescatter` 或固定的 `deepep_high_throughput`。
 显式开启但 P 端配置不受支持时启动报错，避免悄悄失效。
 
 ## 调度语义
@@ -54,7 +55,7 @@ SGLang 当前 `prefill_delayer_max_delay_ms` 只约束 queue-trigger 分支，mi
 源码结构不匹配会报兼容性错误，不回写 vLLM 文件。
 此功能改变 CPU 准入时机，不改变请求路由、token budget 或模型计算。
 
-`tests/runtime_patch/test_prefill_delayer.py` 覆盖真实两进程 stateless Gloo 的
+`tests/runtime_patch/test_prefill_delayer.py` 覆盖真实两进程和四进程 stateless Gloo 的
 迟到、超时、取消、全空闲与 real/dummy 分歧，以及实际安装版本的 KV 分配和
 异步 step：先协商后消费旧 future；提交新 forward 时保留 overlap。另用真实
 Scheduler 和 KV manager 验证 RUNNING chunk 延期不抢占、不分配新 blocks，

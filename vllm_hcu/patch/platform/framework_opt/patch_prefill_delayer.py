@@ -27,7 +27,9 @@ def supported_config(config):
     parallel = config.parallel_config
     return (
         parallel.enable_expert_parallel and parallel.data_parallel_size > 1
-        and parallel.all2all_backend == "allgather_reducescatter"
+        and parallel.all2all_backend in (
+            "allgather_reducescatter", "deepep_high_throughput"
+        )
         and not parallel.enable_dbo
         and not getattr(parallel, "enable_eplb", False)
         and all(getattr(parallel, field, 1) == 1 for field in (
@@ -51,8 +53,11 @@ def apply_to_module(module: ModuleType) -> bool:
         enabled = henvs.VLLM_HCU_PREFILL_DELAYER
         role = getattr(vllm_config.kv_transfer_config, "kv_role", None)
         if enabled and role == "kv_producer" and not supported_config(vllm_config):
-            raise ValueError("HCU prefill delayer requires P-only TP/PP/CP=1, "
-                             "DP>1, AgRs EP, V2 runner, no DBO/EPLB, prefill interval=1")
+            raise ValueError(
+                "HCU prefill delayer requires P-only TP/PP/PCP/DCP=1, DP>1, EP, "
+                "all2all backend allgather_reducescatter or deepep_high_throughput, "
+                "V2 runner, no DBO/EPLB, prefill interval=1"
+            )
         result = original(self, vllm_config, *args, **kwargs)
         if enabled and supported_config(vllm_config):
             from vllm_hcu.v1.prefill_delayer import install
