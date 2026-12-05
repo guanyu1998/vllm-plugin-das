@@ -93,6 +93,14 @@ def test_platform_core_inventory_is_explicit_and_ordered():
             "vllm.model_executor.models.config",
         ),
         (
+            "platform.core_fix.qwen4_moe.config_registry",
+            "vllm.transformers_utils.config",
+        ),
+        (
+            "platform.core_fix.qwen4_moe.chat_template",
+            "vllm.transformers_utils.chat_templates.registry",
+        ),
+        (
             "platform.core_fix.hcu_config.slimquant_registry",
             "vllm.model_executor.layers.quantization",
         ),

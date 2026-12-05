@@ -38,6 +38,8 @@ from . import (
     patch_minimax_m3_video_processor,
     patch_nixl_utils,
     patch_qwen4_exp_pp,
+    patch_qwen4_moe_chat_template,
+    patch_qwen4_moe_config,
     patch_slimquant_registry,
     patch_vllm_config,
 )
@@ -57,6 +59,8 @@ _ORDERED_ADAPTERS = (
     patch_compilation_config,
     patch_vllm_config,
     patch_qwen4_exp_pp,
+    patch_qwen4_moe_config,
+    patch_qwen4_moe_chat_template,
     patch_slimquant_registry,
     patch_hy_v3_reasoning_parser,
     patch_hy_v3_tool_parser,
