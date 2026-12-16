@@ -65,7 +65,11 @@ def activate(context):
         install_qwen4_dmtp()
         return
     install_bf16_reader()
-    install_fast_qsa_select()
+    if os.getenv("DAS_QWEN4_DISPATCH_PROBE") == "1":
+        from .qwen4_dispatch_probe import install as install_dispatch_probe
+        install_dispatch_probe(install_fast_qsa_select)
+    else:
+        install_fast_qsa_select()
     install_qwen4_packed_dp_router()
     install_mtp_local_argmax()
     install_skinny_lm_head()
