@@ -101,3 +101,25 @@ def test_partial_prefix_requires_explicit_checkpoint_pair(monkeypatch):
     cfg.speculative_config = NS(method='mtp', num_speculative_tokens=1)
     with pytest.raises(ValueError):
         _validate(cfg)
+
+
+def test_deterministic_selector_requires_unique_provider(monkeypatch):
+    from hcu_vllm_das.attention.qwen4_qsa import _load_vendor_qsa
+    from flash_attn import qsa_paged_select_tokens_func
+
+    monkeypatch.setenv('DAS_QWEN4_DETERMINISTIC_SELECTOR', '1')
+    monkeypatch.delenv('VLLM_HCU_FAST_QSA_SELECT', raising=False)
+    monkeypatch.delenv('DAS_QWEN4_SELECTOR_AB_LIBRARY', raising=False)
+    try:
+        _load_vendor_qsa.cache_clear()
+        with pytest.raises(ValueError, match='single FlashAttention'):
+            _load_vendor_qsa()
+        monkeypatch.setenv('VLLM_HCU_FAST_QSA_SELECT', '0')
+        select, _ = _load_vendor_qsa()
+        assert select.func is qsa_paged_select_tokens_func and select.keywords == {'deterministic': True}
+        _load_vendor_qsa.cache_clear()
+        monkeypatch.setenv('DAS_QWEN4_SELECTOR_AB_LIBRARY', '/not/loaded.so')
+        with pytest.raises(ValueError, match='single FlashAttention'):
+            _load_vendor_qsa()
+    finally:
+        _load_vendor_qsa.cache_clear()

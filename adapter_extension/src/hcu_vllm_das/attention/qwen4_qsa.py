@@ -103,6 +103,12 @@ def _load_vendor_qsa():
     ):
         raise RuntimeError("FlashAttention wheel lacks the native QSA selector or FP8 reader")
     logger.info("Qwen4Exp QSA selected FlashAttention FP8 and fused token selection")
+    if os.getenv("DAS_QWEN4_DETERMINISTIC_SELECTOR") == "1":
+        if (os.getenv("VLLM_HCU_FAST_QSA_SELECT") != "0"
+                or os.getenv("DAS_QWEN4_SELECTOR_AB_LIBRARY")):
+            raise ValueError("deterministic QSA audit requires a single FlashAttention selector")
+        from functools import partial
+        qsa_paged_select_tokens_func = partial(qsa_paged_select_tokens_func, deterministic=True)
     if os.getenv("DAS_QWEN4_SELECTOR_AB_LIBRARY"):
         from .qwen4_selector_ab import resolve
         qsa_paged_select_tokens_func = resolve(qsa_paged_select_tokens_func)
