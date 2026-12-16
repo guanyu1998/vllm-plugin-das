@@ -3,14 +3,16 @@
 from types import SimpleNamespace as NS
 
 import pytest
+import torch
 from vllm.config import CUDAGraphMode
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from hcu_vllm_das.attention.qwen4_hisparse_eager import _requested, _validate
+from hcu_vllm_das.attention.qwen4_hisparse_pd import receiver, transfer_views
 
 
 def config(monkeypatch):
-    for key in ('VERIFY', 'AUDIT', 'GRAPH', 'PAGE_APC'):
+    for key in ('VERIFY', 'AUDIT', 'GRAPH', 'PAGE_APC', 'PD'):
         monkeypatch.delenv(f'DAS_QWEN4_HISPARSE_{key}', raising=False)
     text = NS(indexer_budget=2048, indexer_compress_ratio=4, indexer_head_dim=128,
               num_key_value_heads=2, num_attention_heads=16, head_dim=256)
@@ -84,6 +86,73 @@ def test_guards(case, monkeypatch):
         cfg.cache_config.prefix_match_unit = 32
     with pytest.raises(ValueError):
         _validate(cfg)
+
+
+def test_offload_receiver_opt_in(monkeypatch):
+    cfg = config(monkeypatch)
+    children = [vars(cfg.kv_transfer_config), dict(kv_connector='MooncakeConnector',
+                kv_role='kv_consumer', kv_connector_extra_config={'mooncake_protocol': 'rdma'})]
+    cfg.kv_transfer_config = NS(kv_connector='MultiConnector', kv_role='kv_both',
+                                kv_connector_extra_config={'connectors': children})
+    assert not _requested(cfg)
+    monkeypatch.setenv('DAS_QWEN4_HISPARSE_PD', 'decode')
+    assert receiver(cfg.kv_transfer_config) and _requested(cfg)
+    children[1]['kv_connector_extra_config']['mooncake_protocol'] = 'hip'
+    with pytest.raises(ValueError):
+        _requested(cfg)
+
+
+def test_transfer_spans_keep_page_padding_and_offset():
+    backing = torch.arange(128, dtype=torch.uint8)
+    tensor = NS(layers=['a', 'b'], offset=2, block_stride=32, layer_stride=12, size=128,
+                host_resident=True)
+    config = NS(transfer_group_index_by_layer=dict(a=0, b=0), kv_cache_tensors=[tensor],
+                num_blocks_of=lambda t: 4, transfer_groups=[tensor])
+    caches = dict(a=backing[2:], b=backing[14:])
+    specs = {n: NS(page_size_bytes=10, block_size=1) for n in caches}
+    views = transfer_views(config, caches, specs, True)
+    for i, v in enumerate(views.values()):
+        assert v.data_ptr() == backing.data_ptr() + 2 + 12 * i
+        assert v.stride(0) == 32 and v[0].numel() == 10
+        torch.testing.assert_close(v[3].flatten(), backing[98+12*i:108+12*i])
+    with pytest.raises(ValueError):
+        transfer_views(config, caches, specs, False)
+    tensor.offset = 13
+    with pytest.raises(ValueError):
+        transfer_views(config, caches, specs, True)
+
+
+def test_host_layer_major_spans():
+    raw = torch.arange(256, dtype=torch.uint8)
+    tensor = NS(layers=['a', 'b'], offset=0, block_stride=32, layer_stride=128,
+                size=256, host_resident=True)
+    cfg = NS(transfer_group_index_by_layer=dict(a=0, b=0), kv_cache_tensors=[tensor],
+             num_blocks_of=lambda t: 4, transfer_groups=[tensor])
+    caches = dict(a=raw[:128], b=raw[128:])
+    specs = {n: NS(page_size_bytes=32, block_size=1) for n in caches}
+    views = transfer_views(cfg, caches, specs, True)
+    for name, view in views.items():
+        torch.testing.assert_close(view.flatten(), caches[name])
+    with pytest.raises(ValueError):
+        transfer_views(cfg, dict(a=raw, b=raw), specs, True)
+
+
+def test_exact_pinned_subrange():
+    backing = torch.arange(288, dtype=torch.int32).to(torch.uint8)
+    registered = backing[17:273]
+    tensor = NS(layers=['a', 'b'], offset=0, block_stride=32, layer_stride=128,
+                size=256, host_resident=True)
+    cfg = NS(transfer_group_index_by_layer=dict(a=0, b=0), kv_cache_tensors=[tensor],
+             num_blocks_of=lambda t: 4, transfer_groups=[tensor])
+    caches = dict(a=registered[:128], b=registered[128:])
+    specs = {n: NS(page_size_bytes=32, block_size=1) for n in caches}
+    views = transfer_views(cfg, caches, specs, True, registered)
+    for name, view in views.items():
+        assert view.untyped_storage().data_ptr() == registered.data_ptr()
+        assert view.untyped_storage().nbytes() == 256
+        torch.testing.assert_close(view.flatten(), caches[name])
+    with pytest.raises(ValueError):
+        transfer_views(cfg, caches, specs, True, backing[:256])
 
 
 def test_partial_prefix_requires_explicit_checkpoint_pair(monkeypatch):

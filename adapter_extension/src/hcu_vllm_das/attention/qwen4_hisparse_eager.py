@@ -22,6 +22,9 @@ def _requested(cfg):
     transfer = getattr(cfg, 'kv_transfer_config', None)
     if getattr(transfer, 'kv_connector', None) == 'HiSparseConnector':
         return True
+    if os.getenv('DAS_QWEN4_HISPARSE_PD') == 'decode':
+        from .qwen4_hisparse_pd import receiver
+        return receiver(transfer)
     return False
 
 
@@ -105,6 +108,8 @@ def _classify(specs):
 def _groups(cfg, specs):
     # get_kv_cache_spec is called before Core resolves layout across ranks.
     # Require an explicit request here and recheck Core's result at allocation.
+    if os.getenv('DAS_QWEN4_HISPARSE_PD') == 'decode':
+        specs = dict(sorted(specs.items()))
     pending = cfg.cache_config.kv_cache_layout is None
     if pending and os.environ.get('VLLM_KV_CACHE_LAYOUT') != 'BLNHC':
         raise ValueError('Qwen4 HiSparse requires explicit VLLM_KV_CACHE_LAYOUT=BLNHC')

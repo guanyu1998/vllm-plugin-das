@@ -235,6 +235,10 @@ def apply_to_module(module: ModuleType) -> bool:
         if model_config is None or getattr(model_config, "use_mla", False):
             return orig_layout_fn(cls, vllm_config)
         if _uses_qwen4_exp_qsa(model_config):
+            if os.getenv("DAS_QWEN4_HISPARSE_PD") in ("prefill", "decode"):
+                from .attention.qwen4_hisparse_pd import check_transport
+                check_transport(vllm_config)
+                return "BLNHC"
             logger.info(
                 "HCU MooncakeConnector setting KV cache layout to BLHNC for "
                 "Qwen4Exp QSA heterogeneous TP-safe KV transfer."

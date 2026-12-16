@@ -91,6 +91,9 @@ def activate(context):
             or os.environ.get("DAS_QWEN4_HISPARSE_GRAPH") == "1"):
         from .attention.qwen4_hisparse_eager import install as install_eager_offload
         install_eager_offload()
+    if os.environ.get("DAS_QWEN4_HISPARSE_PD") in ("prefill", "decode"):
+        from .attention.qwen4_hisparse_pd import install as install_hisparse_pd
+        install_hisparse_pd()
     if os.environ.get("DAS_QWEN4_LOGIT_AUDIT") == "1":
         from .qwen4_logit_audit import install as install_logit_audit
         install_logit_audit()
