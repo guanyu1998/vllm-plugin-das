@@ -529,6 +529,9 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
 
     orig_init = cls.__init__
     orig_can_use = cls._can_use_fused_gdn_mtp_decode
+    if os.getenv("DAS_QWEN4_GDN_ROLLBACK_AUDIT") == "1":
+        from .qwen4_gdn_rollback import check_accepted_state
+        fused_fn = check_accepted_state(fused_fn)
     orig_decode_spec = cls._forward_core_decode_spec_fused_norm
     orig_core_fused_norm = cls._forward_core_fused_norm
     is_conv_state_dim_first = gdn_mod.is_conv_state_dim_first
