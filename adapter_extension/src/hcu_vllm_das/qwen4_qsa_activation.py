@@ -83,6 +83,12 @@ def activate(context):
     install_qsa_output_gate()
     install_mtp_share_qsa_indices()
     install_qwen4_dmtp()
+    if os.environ.get("DAS_QWEN4_GRAPH_EVENTS") == "1":
+        from .qwen4_graph_events import install as install_graph_events
+        install_graph_events()
+    if os.environ.get("DAS_QWEN4_PROFILE_RANGES") == "1":
+        from .qwen4_profile_ranges import install as install_profile_ranges
+        install_profile_ranges()
 
 
 def extension_spec():
