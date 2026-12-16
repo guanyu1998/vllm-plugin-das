@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from hcu_vllm_das import qwen4_profile_ranges
+from hcu_vllm_das import gdn_ck, qwen4_profile_ranges
 from hcu_vllm_das.attention import qwen4_selector_ab
 
 
@@ -22,6 +22,10 @@ def test_provider_rejects_unknown_binary(tmp_path, monkeypatch):
     monkeypatch.setenv('DAS_QWEN4_SELECTOR_AB_SHA256', '0' * 64)
     with pytest.raises(ValueError, match='digest'):
         qwen4_selector_ab.resolve(orig)
+    with pytest.raises(ValueError, match='SHA256'):
+        gdn_ck._slot_provider(str(lib), '0' * 64)
+    with pytest.raises(ValueError, match='absolute'):
+        gdn_ck._slot_provider('relative.so', None)
 
 
 def test_selector_small_shape_uses_vendor(tmp_path, monkeypatch):
@@ -39,6 +43,18 @@ def test_selector_small_shape_uses_vendor(tmp_path, monkeypatch):
                       2048, 4, out=None)
     assert invoke(127) == 'vendor'
     assert invoke(128) == 'trial'
+
+
+def test_missing_slot_provider_before_dispatch(monkeypatch):
+    import importlib
+    def missing(name):
+        raise ModuleNotFoundError(name=name)
+    monkeypatch.setattr(importlib, 'import_module', missing)
+    gdn_ck._slot_provider.cache_clear()
+    try:
+        assert gdn_ck._slot_provider('aiter', None) is None
+    finally:
+        gdn_ck._slot_provider.cache_clear()
 
 
 def test_profile_does_not_double_wrap_or_swallow_error():

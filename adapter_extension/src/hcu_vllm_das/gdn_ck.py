@@ -45,6 +45,37 @@ def _log_dispatch(has_checkpoint):
     logger.info("GDN prefill dispatched to CK gfx936 (VTILE64, in-place FP32 slot, checkpoint=%s)", has_checkpoint)
 
 
+@functools.cache
+def _slot_provider(provider, digest):
+    """Resolve before dispatch; never retry a kernel that may have mutated state."""
+    if provider == "aiter":
+        from importlib import import_module
+
+        try:
+            ck_gdn = import_module("aiter.ops.ck_gdn")
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"aiter", "aiter.ops", "aiter.ops.ck_gdn"}:
+                raise
+            logger.warning("AITER CK GDN is missing; retaining CK v1")
+            return None
+
+        op = getattr(ck_gdn, "ck_gdn_prefill_slot", None)
+        if not callable(op):
+            logger.warning("AITER lacks ck_gdn_prefill_slot; retaining CK v1")
+            return None
+    else:
+        path = Path(provider)
+        if not path.is_absolute():
+            raise ValueError("DAS_GDN_CK_SLOT must be 'aiter' or an absolute path")
+        with path.open("rb") as src:
+            if hashlib.file_digest(src, "sha256").hexdigest() != digest:
+                raise ValueError("DAS_GDN_CK_SLOT_SHA256 mismatch")
+        torch.ops.load_library(str(path))
+        op = torch.ops.q4ck.slot.default
+    logger.info("GDN CK prefill slot provider: %s", provider)
+    return op
+
+
 def run(metadata, state, q, k, v, g, beta, checkpoint=None):
     """Return None only before launch. Indices come from vLLM's packed metadata builder."""
     if q.ndim != 4 or not q.is_cuda:
@@ -87,22 +118,28 @@ def run(metadata, state, q, k, v, g, beta, checkpoint=None):
     if any(item is None or item.device != device or item.shape != shape or item.dtype not in types
            for item, shape, types in fields):
         return None
-    slot = prebuilt(device, "ck_gdn", "ck_gdn_prefill_slot", "gdn_ck", "VLLM_HCU_GDN_CK_LIBRARY")
-    if slot is not None:
-        with torch.cuda.device(device):
-            result = slot(
-                q[0], k[0], v[0], g[0], beta[0], seq.long().contiguous(),
-                indices.long().contiguous(), offsets.long().contiguous(), state,
-                slots.contiguous(), history.contiguous(),
-                checkpoint_offsets=checkpoint.checkpoint_offsets.long().contiguous() if checkpoint is not None else None,
-                checkpoint_slots=checkpoint.state_indices.long().contiguous() if checkpoint is not None else None,
-            )
-        _log_dispatch(checkpoint is not None)
-        return result.unsqueeze(0)
-    kernel = _kernel()
-    if kernel is None:
-        return None
     with torch.cuda.device(device):
+        # An explicit slot provider takes precedence over automatic AITER discovery.
+        provider = os.getenv("DAS_GDN_CK_SLOT")
+        if provider:
+            slot = _slot_provider(provider, os.getenv("DAS_GDN_CK_SLOT_SHA256"))
+        else:
+            slot = prebuilt(device, "ck_gdn", "ck_gdn_prefill_slot", "gdn_ck", "VLLM_HCU_GDN_CK_LIBRARY")
+        if slot is not None:
+            # Only export the scheduler's internal 64-token checkpoint cuts.
+            cuts = checkpoint.checkpoint_offsets.long().contiguous() if checkpoint is not None else None
+            destinations = checkpoint.state_indices.long().contiguous() if checkpoint is not None else None
+            args = (q[0], k[0], v[0], g[0], beta[0], seq.long().contiguous(),
+                    indices.long().contiguous(), offsets.long().contiguous(), state,
+                    slots.contiguous(), history.contiguous())
+            if provider:
+                return slot(*args, cuts, destinations, None, None).unsqueeze(0)
+            result = slot(*args, checkpoint_offsets=cuts, checkpoint_slots=destinations)
+            _log_dispatch(checkpoint is not None)
+            return result.unsqueeze(0)
+        kernel = _kernel()
+        if kernel is None:
+            return None
         tensors = (q, k, v, g, beta, seq.long().contiguous(), indices.long().contiguous(),
                    offsets.long().contiguous(), state, slots.contiguous(), torch.empty_like(g),
                    v.new_empty(1, tokens, 32, 64), torch.empty_like(v), torch.empty_like(v),
