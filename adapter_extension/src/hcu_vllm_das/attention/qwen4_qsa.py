@@ -266,7 +266,11 @@ def install():
         num_tokens = raw_metadata.num_actual_tokens
         raw_key_cache = self.raw_key_cache
         q = projected_q.new_empty(num_tokens, self.index_n_heads, self.index_head_dim)
-        key_cache, value_cache = _cache_views(attn.kv_cache, attn.head_dim)
+        offload = getattr(attn, "_hcu_qsa_offload", None)
+        if offload is None:
+            key_cache, value_cache = _cache_views(attn.kv_cache, attn.head_dim)
+        else:
+            key_cache, value_cache, slot_mapping = offload.target(num_tokens)
         main_outputs = e5m2_prepare(
             projected_q,
             raw_keys,
@@ -298,6 +302,8 @@ def install():
             main_v_scale=attn._v_scale,
             main_gate_out=None if gate_out is None else gate_out[:num_tokens],
         )
+        if offload is not None:
+            offload.finish()
         return q, main_outputs
 
     @wraps(select_tokens)
@@ -340,11 +346,17 @@ def install():
         if getattr(self, "_hcu_qsa_reader", None) is None or self.kv_cache_dtype != _E5M2:
             return update_cache(self, layer, key, value, kv_cache, slot_mapping)
         if slot_mapping.numel():
-            key_cache, value_cache = _cache_views(kv_cache, self.head_size)
+            offload = getattr(layer, "_hcu_qsa_offload", None)
+            if offload is None:
+                key_cache, value_cache = _cache_views(kv_cache, self.head_size)
+            else:
+                key_cache, value_cache, slot_mapping = offload.target(slot_mapping.numel())
             reshape_and_cache_e5m2(
                 key, value, key_cache, value_cache, slot_mapping,
                 layer._k_scale, layer._v_scale,
             )
+            if offload is not None:
+                offload.finish()
 
     @wraps(run_attention)
     def attend(self, layer, query, key, value, kv_cache, attn_metadata, output,
@@ -364,6 +376,14 @@ def install():
         n = attn_metadata.num_actual_tokens
         output.zero_()
         if n:
+            offload = getattr(layer, "_hcu_qsa_offload", None)
+            if offload is not None:
+                offload.attend(
+                    query[:n], layer.topk_indices_buffer[:n], output[:n],
+                    layer._k_scale, layer._v_scale, vendor,
+                    getattr(attn_metadata, "max_seq_len", None),
+                )
+                return output
             key_cache, value_cache = _cache_views(kv_cache, self.head_size)
             logical_indices = layer.topk_indices_buffer[:n]
             max_seq_len = attn_metadata.max_seq_len
