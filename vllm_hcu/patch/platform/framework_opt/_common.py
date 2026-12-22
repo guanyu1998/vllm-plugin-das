@@ -10,9 +10,7 @@ from collections.abc import Callable, Sequence
 from types import ModuleType
 from typing import Any
 
-
-class PatchCompatibilityError(RuntimeError):
-    """The imported object is not the audited target vLLM API."""
+from vllm_hcu.patch.platform_errors import PatchCompatibilityError
 
 
 def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:

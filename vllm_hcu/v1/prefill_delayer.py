@@ -27,7 +27,7 @@ from types import MethodType
 import torch
 import torch.distributed as dist
 
-from vllm_hcu.patch.platform.framework_opt._common import PatchCompatibilityError
+from vllm_hcu.patch.platform_errors import PatchCompatibilityError
 
 logger = logging.getLogger(__name__)
 _ATTR = "_hcu_prefill_delayer"
