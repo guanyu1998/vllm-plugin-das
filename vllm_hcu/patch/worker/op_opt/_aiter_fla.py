@@ -15,6 +15,7 @@ vLLM's NULL_BLOCK_ID=0 convention; callers must remap padding indices.
 from __future__ import annotations
 
 import importlib
+import inspect
 from collections.abc import Callable
 
 from ._common import PatchCompatibilityError, require_exact_signature
@@ -133,11 +134,22 @@ def make_aiter_gdn_resolver(name: str) -> Callable[[], Callable | None]:
             raise PatchCompatibilityError(
                 f"optional {_MODULE}.{attribute} exists but is not callable"
             )
+        args, kwargs = positional, defaults
+        if (name == "chunk_gated_delta_rule_fwd_h"
+                and "checkpoint_state" in inspect.signature(candidate).parameters):
+            extra = {
+                "checkpoint_state": None,
+                "checkpoint_offsets": None,
+                "checkpoint_state_indices": None,
+                "null_state_index": -1,
+            }
+            args = positional + tuple(extra)
+            kwargs = {**defaults, **extra}
         require_exact_signature(
             candidate,
-            f"{_MODULE}.{attribute} (audited aiter {_AUDITED_VERSION})",
-            positional=positional,
-            defaults=defaults,
+            f"{_MODULE}.{attribute} (audited aiter {_AUDITED_VERSION} or FP32 checkpoint ABI)",
+            positional=args,
+            defaults=kwargs,
         )
         kernel = candidate
         resolved = True

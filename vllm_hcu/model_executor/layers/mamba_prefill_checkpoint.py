@@ -43,33 +43,13 @@ def boltops_checkpoint_kernel():
 
 @functools.lru_cache(maxsize=1)
 def aiter_checkpoint_kernel():
-    """Use the project-local native HIP extension only when it is installed."""
-    try:
-        module = importlib.import_module("aiter_kernel.ops.fla")
-    except ModuleNotFoundError as exc:
-        if exc.name is None or not "aiter_kernel.ops.fla".startswith(exc.name):
-            raise
-        return None
+    """Resolve the checked FP32 checkpoint ABI from the installed AITER wheel."""
+    import inspect
     from vllm_hcu.patch.worker.op_opt._aiter_fla import make_aiter_gdn_resolver
-    from vllm_hcu.patch.worker.op_opt._common import require_exact_signature
 
-    if make_aiter_gdn_resolver("chunk_gated_delta_rule_fwd_h")() is None:
+    kernel = make_aiter_gdn_resolver("chunk_gated_delta_rule_fwd_h")()
+    if kernel is None or "checkpoint_state" not in inspect.signature(kernel).parameters:
         return None
-    kernel = module.chunk_gated_delta_rule_fwd_vllm_hip_blockdim64
-    require_exact_signature(
-        kernel, "aiter_kernel.ops.fla.chunk_gated_delta_rule_fwd_vllm_hip_blockdim64",
-        positional=("k", "w", "u", "g", "gk", "initial_state", "initial_state_indices",
-                    "output_final_state", "chunk_size", "save_new_value", "cu_seqlens",
-                    "chunk_indices", "chunk_offsets", "use_exp2", "transpose_state_layout",
-                    "kernel_cfg", "checkpoint_state", "checkpoint_offsets", "checkpoint_state_indices",
-                    "null_state_index"),
-        defaults={"g": None, "gk": None, "initial_state": None, "initial_state_indices": None,
-                  "output_final_state": True, "chunk_size": 64, "save_new_value": True,
-                  "cu_seqlens": None, "chunk_indices": None, "chunk_offsets": None,
-                  "use_exp2": False, "transpose_state_layout": True, "kernel_cfg": None,
-                  "checkpoint_state": None, "checkpoint_offsets": None, "checkpoint_state_indices": None,
-                  "null_state_index": -1},
-    )
     return kernel
 
 
