@@ -44,10 +44,20 @@ the draft writes. The output copy still overlaps draft execution. This is
 automatic on the producer and leaves the consumer's completion event unchanged.
 
 On gfx936 with FP8 E5M2 KV, fused QSA preparation defaults to FlashAttention.
-Use a wheel that exports `qsa_prepare_fp8_func` with both
-`use_logical_rope_positions` and `rope_valid`. Leave
-`VLLM_HCU_QSA_PREPARE_DIR` unset. Setting that directory selects the external
-HIP extension, which bypasses the plugin's fused RoPE checks.
+The plugin requires `rope_valid` on `qsa_prepare_fp8_func` and checks it after
+each fused call. When the wheel also exposes `use_logical_rope_positions`,
+the plugin selects the position source explicitly.
+
+With a `rope_valid`-only wheel, the ring layout determines the position source.
+Text-only targets can fuse when the ring stores keys alone. Multimodal targets
+and MTP drafts can fuse when it also stores RoPE coordinates. Other combinations
+fall back before any cache writes. In particular, a text-only target with an
+MRoPE ring must still write its coordinates, so the plugin keeps the original
+layout and uses guarded unfused preparation. Target and draft compile keys
+track these decisions separately.
+
+Leave `VLLM_HCU_QSA_PREPARE_DIR` unset. Setting that directory selects the
+external HIP extension, which bypasses the plugin's fused RoPE checks.
 
 Setting `VLLM_HCU_QSA_FUSED_PREPARE=0` or falling back when the fused op is
 unavailable uses the plugin's guarded Core Triton path. It checks history

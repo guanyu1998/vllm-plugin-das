@@ -7,7 +7,7 @@ import sys
 import warnings
 from copy import copy
 from functools import lru_cache, partial, wraps
-from inspect import signature
+from inspect import Parameter, signature
 from importlib import import_module
 from types import ModuleType
 
@@ -35,24 +35,33 @@ logger = logging.getLogger("vllm.hcu_das_qwen4_qsa")
 _QSA_PREPARE_FACTOR = "VLLM_HCU_QSA_E5M2_PREPARE_ENABLED"
 
 
-def _uses_e5m2_prepare():
-    return _load_e5m2_fused_prepare() is not None
+def _prepare_fused():
+    return True
 
 
-def _resolve_e5m2_prepare():
+def _prepare_unfused():
+    return False
+
+
+def _resolve_e5m2_prepare(*, text_only, cache_has_rope_pos, is_draft):
     # Core traces two different opaque ops. The non-fused op does not carry
     # qkv, so loading its cached graph with a fused indexer is invalid.
     from vllm import envs
 
-    prepare = _load_e5m2_fused_prepare()
-    owner = envs.environment_variables.setdefault(_QSA_PREPARE_FACTOR, _uses_e5m2_prepare)
-    if owner is not _uses_e5m2_prepare:
+    prepare = _load_e5m2_fused_prepare(
+        text_only=text_only, cache_has_rope_pos=cache_has_rope_pos,
+    )
+    # A text-only target and its draft can use different ops in the same worker.
+    key = _QSA_PREPARE_FACTOR + ("_DRAFT" if is_draft else "")
+    owner = envs.environment_variables.get(key)
+    if owner is not None and owner is not _prepare_fused and owner is not _prepare_unfused:
         raise RuntimeError("QSA prepare compile factor already has another owner")
+    envs.environment_variables[key] = _prepare_fused if prepare is not None else _prepare_unfused
     return prepare
 
 
-@lru_cache(maxsize=1)
-def _load_e5m2_fused_prepare():
+@lru_cache(maxsize=4)
+def _load_e5m2_fused_prepare(*, text_only=False, cache_has_rope_pos=True):
     mode = os.getenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
     if not qwen4_optional_ops_enabled() or mode == "0":
         return None
@@ -76,13 +85,32 @@ def _load_e5m2_fused_prepare():
                 "Falling back to guarded unfused QSA."
             )
             return None
-        required = {"use_logical_rope_positions", "rope_valid"}
-        if not required.issubset(signature(prepare).parameters):
-            raise RuntimeError(
-                "Qwen4 FP8 QSA requires a FlashAttention wheel with "
-                "use_logical_rope_positions and rope_valid"
+        try:
+            params = signature(prepare).parameters
+        except (TypeError, ValueError) as exc:
+            logger.warning("Cannot inspect QSA prepare, using guarded unfused QSA: %s", exc)
+            return None
+        keywords = (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+        if "rope_valid" not in params or params["rope_valid"].kind not in keywords:
+            logger.warning("FlashAttention lacks rope_valid. Falling back to guarded unfused QSA.")
+            return None
+        logical = params.get("use_logical_rope_positions")
+        if logical is not None and logical.kind in keywords:
+            return partial(prepare, use_logical_rope_positions=text_only)
+        # Without a separate switch FA reads cached axes whenever the ring
+        # stores them. Never change the layout to force logical positions.
+        needs_cached_axes = not text_only
+        if logical is not None or cache_has_rope_pos != needs_cached_axes:
+            logger.warning(
+                "FlashAttention cannot select the required RoPE source "
+                "(text_only=%s, cache_has_rope_pos=%s). Falling back to guarded unfused QSA.",
+                text_only, cache_has_rope_pos,
             )
-        logger.info("Qwen4Exp QSA enabled FlashAttention qsa_prepare_fp8_func with RoPE checks")
+            return None
+        logger.info(
+            "Qwen4 QSA using FlashAttention rope_valid with cache_has_rope_pos=%s",
+            cache_has_rope_pos,
+        )
         return prepare
     if os.path.isdir(kernel_dir) and kernel_dir not in sys.path:
         sys.path.insert(0, kernel_dir)
@@ -95,10 +123,15 @@ def _load_e5m2_fused_prepare():
     return qsa_prepare_fp8_e5m2
 
 
+def _is_draft(model_config, speculative_config):
+    draft = getattr(speculative_config, "draft_model_config", None)
+    return draft is not None and model_config is draft
+
+
 def _text_only(model_config, speculative_config=None):
     # MTP constructs a text-only draft config even for a multimodal target.
     # Its shifted positions need not match the target's logical token indices.
-    if model_config is getattr(speculative_config, "draft_model_config", None):
+    if _is_draft(model_config, speculative_config):
         return False
     # A 1-D decode can follow a multi-axis prefix, including after PD transfer.
     mm = getattr(model_config, "multimodal_config", None)
@@ -370,10 +403,9 @@ def install():
             self, vllm_config=vllm_config, config=config, layer_id=layer_id,
             quant_config=quant_config, reduce_results=reduce_results, prefix=prefix,
         )
-        self.indexer._hcu_unfused_text_only = _text_only(
-            getattr(vllm_config, "model_config", None),
-            getattr(vllm_config, "speculative_config", None),
-        )
+        model_config = getattr(vllm_config, "model_config", None)
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        self.indexer._hcu_unfused_text_only = _text_only(model_config, speculative_config)
         if fp8_arch is not None:
             # The indexer specifies BF16 independently. Read the final block
             # size from the shared config after Core aligns the hybrid caches.
@@ -401,7 +433,11 @@ def install():
                 self.impl._stable_prefix = True
             self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
             e5m2_fused_prepare = (
-                _resolve_e5m2_prepare()
+                _resolve_e5m2_prepare(
+                    text_only=self.indexer._hcu_unfused_text_only,
+                    cache_has_rope_pos=self.indexer.raw_key_cache.cache_rope_positions,
+                    is_draft=_is_draft(model_config, speculative_config),
+                )
                 if kv_cache_dtype == _E5M2 and getattr(self, "use_fused_qsa_prepare", False)
                 else None
             )
@@ -411,7 +447,7 @@ def install():
                     self.indexer._hcu_qsa_text_only = self.indexer._hcu_unfused_text_only
                     if layer_id == 0 or "mtp" in prefix:
                         logger.info(
-                            "Qwen4 QSA %s use_logical_rope_positions=%s",
+                            "Qwen4 QSA %s fused prepare with rope_valid, text_only=%s",
                             prefix, self.indexer._hcu_qsa_text_only,
                         )
                 self.use_fused_qsa_prepare = True
@@ -450,10 +486,7 @@ def install():
                     positions, raw_metadata.logical_positions, slot_mapping[:num_tokens]
                 )
             # Reset on every graph replay without synchronizing with the host.
-            rope_args = dict(
-                use_logical_rope_positions=text_only,
-                rope_valid=torch.ones((), dtype=torch.int32, device=positions.device),
-            )
+            rope_args["rope_valid"] = torch.ones((), dtype=torch.int32, device=positions.device)
         main_outputs = e5m2_prepare(
             projected_q,
             raw_keys,

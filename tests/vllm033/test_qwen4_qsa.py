@@ -62,15 +62,9 @@ def test_qsa_legacy_selector_preserves_abi():
     assert provider._prefix_selector(legacy, cache) is legacy
 
 
-@pytest.mark.parametrize("wrapper,native", [(True, True), (True, False), (False, True), (True, None)])
-def test_flash_prepare_needs_both_entry_points(monkeypatch, wrapper, native):
-    from hcu_vllm_das.attention import qwen4_qsa as provider
-
-    def prepare(*, use_logical_rope_positions, rope_valid):
-        pytest.fail("loading a provider must not launch it")
-
+def _mock_flash_prepare(monkeypatch, provider, prepare, native=True):
     modules = {
-        "flash_attn": SimpleNamespace(qsa_prepare_fp8_func=prepare if wrapper else None),
+        "flash_attn": SimpleNamespace(qsa_prepare_fp8_func=prepare),
         "flash_attn.flash_attn_interface": SimpleNamespace(
             # Mock fabricates a callable on arbitrary attribute access.
             flash_attn_cuda=Mock() if native is None else SimpleNamespace(
@@ -78,19 +72,34 @@ def test_flash_prepare_needs_both_entry_points(monkeypatch, wrapper, native):
             )
         ),
     }
-    monkeypatch.delenv("VLLM_HCU_QSA_FUSED_PREPARE", raising=False)
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
     monkeypatch.delenv("VLLM_HCU_QSA_PREPARE_DIR", raising=False)
     monkeypatch.setattr(provider, "import_module", modules.__getitem__)
+
+
+@pytest.mark.parametrize("wrapper,native", [(True, True), (True, False), (False, True), (True, None)])
+def test_flash_prepare_needs_both_entry_points(monkeypatch, wrapper, native):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    def prepare(*, use_logical_rope_positions, rope_valid):
+        pytest.fail("loading a provider must not launch it")
+
+    _mock_flash_prepare(monkeypatch, provider, prepare if wrapper else None, native)
+    monkeypatch.delenv("VLLM_HCU_QSA_FUSED_PREPARE", raising=False)
     load = provider._load_e5m2_fused_prepare.__wrapped__
-    assert load() is (prepare if wrapper and native else None)
+    assert (load() is not None) == bool(wrapper and native)
     monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
-    assert load() is (prepare if wrapper and native else None)
-    if wrapper and native:
-        modules["flash_attn"].qsa_prepare_fp8_func = lambda: None
-        with pytest.raises(RuntimeError, match="rope_valid"):
-            load()
+    assert (load() is not None) == bool(wrapper and native)
     monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "0")
     assert load() is None
+
+
+@pytest.mark.parametrize("prepare", [lambda **kwargs: None, lambda rope_valid, /: None, int])
+def test_flash_prepare_requires_explicit_rope_valid_keyword(monkeypatch, prepare):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    _mock_flash_prepare(monkeypatch, provider, prepare)
+    assert provider._load_e5m2_fused_prepare.__wrapped__() is None
 
 
 def test_qsa_explicit_prepare_dir(monkeypatch, tmp_path):
@@ -208,16 +217,36 @@ def test_unfused_qsa_position_source_and_bounds(monkeypatch, text):
     run(torch.zeros_like(logical))
 
 
-@pytest.mark.parametrize("text_only", [True, False, None])
-def test_qsa_fused_rope_guard(text_only):
+@pytest.mark.parametrize("text_only,logical_switch", [
+    (True, True), (False, True), (True, False), (False, False), (None, False),
+])
+def test_qsa_fused_rope_guard(monkeypatch, text_only, logical_switch):
     from hcu_vllm_das.attention import qwen4_qsa as provider
 
     provider.install()
     norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
-    prepare = Mock()
+    calls = Mock()
+    cache_positions = logical_switch or not text_only
+
+    def full(*args, rope_valid, use_logical_rope_positions, **kwargs):
+        calls(*args, rope_valid=rope_valid,
+              use_logical_rope_positions=use_logical_rope_positions, **kwargs)
+
+    def limited(*args, rope_valid, **kwargs):
+        assert "use_logical_rope_positions" not in kwargs
+        calls(*args, rope_valid=rope_valid, **kwargs)
+
+    # Explicit HIP overrides bypass the FlashAttention RoPE protocol.
+    prepare = calls
+    if text_only is not None:
+        _mock_flash_prepare(monkeypatch, provider, full if logical_switch else limited)
+        prepare = provider._load_e5m2_fused_prepare.__wrapped__(
+            text_only=text_only, cache_has_rope_pos=cache_positions,
+        )
+        assert prepare is not None
     indexer = SimpleNamespace(
         _hcu_e5m2_fused_prepare=prepare, _hcu_qsa_text_only=text_only,
-        raw_key_cache=SimpleNamespace(kv_cache=None, cache_rope_positions=True),
+        raw_key_cache=SimpleNamespace(kv_cache=None, cache_rope_positions=cache_positions),
         compressed_key_cache=SimpleNamespace(kv_cache=None),
         index_n_heads=4, index_head_dim=128, compress_ratio=4,
         rotary_emb=SimpleNamespace(cos_sin_cache=None), q_layernorm=norm, k_layernorm=norm,
@@ -242,18 +271,22 @@ def test_qsa_fused_rope_guard(text_only):
     if not text_only:
         axes[1] += 5
     run(axes)
-    args, kwargs = prepare.call_args
+    args, kwargs = calls.call_args
     assert torch.equal(args[2], positions if text_only else axes)
+    assert kwargs["cache_has_rope_pos"] is cache_positions
     if text_only is None:
         assert "rope_valid" not in kwargs and "use_logical_rope_positions" not in kwargs
         return
-    assert kwargs["use_logical_rope_positions"] is text_only
+    if logical_switch:
+        assert kwargs["use_logical_rope_positions"] is text_only
+    else:
+        assert "use_logical_rope_positions" not in kwargs
     assert kwargs["rope_valid"].dtype == torch.int32
     assert kwargs["rope_valid"].item() == 1
-    prepare.side_effect = lambda *args, **kw: kw["rope_valid"].zero_()
+    calls.side_effect = lambda *args, **kw: kw["rope_valid"].zero_()
     with pytest.raises(RuntimeError, match="invalid or estimated"):
         run(positions)
-    assert prepare.call_args.kwargs["use_logical_rope_positions"] is text_only
+    assert calls.call_args.kwargs["rope_valid"] is not kwargs["rope_valid"]
     assert kwargs["rope_valid"].item() == 1
 
 
@@ -286,18 +319,41 @@ def test_qsa_compile_keys_follow_the_resolved_prepare_abi(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_USE_MEGA_AOT_ARTIFACT", False)
     monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
     # Identical switch, but one wheel lacks the native op.
-    monkeypatch.setattr(provider, "_load_e5m2_fused_prepare", lambda: None)
-    assert provider._resolve_e5m2_prepare() is None
+    options = dict(text_only=False, cache_has_rope_pos=True, is_draft=False)
+    monkeypatch.setattr(provider, "_load_e5m2_fused_prepare", lambda **kw: None)
+    assert provider._resolve_e5m2_prepare(**options) is None
     assert envs.compile_factors()[key] is False
     unfused = aot_compile_hash_factors(config)
     prepare = Mock()
-    monkeypatch.setattr(provider, "_load_e5m2_fused_prepare", lambda: prepare)
-    assert provider._resolve_e5m2_prepare() is prepare
+    monkeypatch.setattr(provider, "_load_e5m2_fused_prepare", lambda **kw: prepare)
+    assert provider._resolve_e5m2_prepare(**options) is prepare
     assert envs.compile_factors()[key] is True
     assert aot_compile_hash_factors(config) != unfused
     envs.environment_variables[key] = lambda: False
     with pytest.raises(RuntimeError, match="another owner"):
-        provider._resolve_e5m2_prepare()
+        provider._resolve_e5m2_prepare(**options)
+
+
+def test_rope_valid_only_resolves_target_and_draft_separately(monkeypatch):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+    from vllm import envs
+
+    def prepare(*, rope_valid):
+        pytest.fail("resolution must not launch the operator")
+
+    _mock_flash_prepare(monkeypatch, provider, prepare)
+    resolve = provider._resolve_e5m2_prepare
+    key = provider._QSA_PREPARE_FACTOR
+    # A language-only target still stores three axes. Its draft needs those
+    # cached coordinates, even if both see 1-D positions during decode.
+    assert resolve(text_only=True, cache_has_rope_pos=True, is_draft=False) is None
+    assert resolve(text_only=False, cache_has_rope_pos=True, is_draft=True) is prepare
+    assert envs.compile_factors()[key] is False
+    assert envs.compile_factors()[key + "_DRAFT"] is True
+    assert resolve(text_only=True, cache_has_rope_pos=False, is_draft=False) is prepare
+    assert resolve(text_only=False, cache_has_rope_pos=False, is_draft=True) is None
+    assert envs.compile_factors()[key] is True
+    assert envs.compile_factors()[key + "_DRAFT"] is False
 
 
 @pytest.fixture(autouse=True)
@@ -307,6 +363,8 @@ def restore_qsa_installation(monkeypatch):
     from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+    # Do not reuse a provider selected against another test's simulated wheel.
+    provider._load_e5m2_fused_prepare.cache_clear()
     monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
     originals = [
         (provider.qsa.Qwen4ExpQSAAttention, '__init__'),
@@ -323,6 +381,7 @@ def restore_qsa_installation(monkeypatch):
         monkeypatch.setattr(owner, name, value)
     yield
     monkeypatch.undo()
+    provider._load_e5m2_fused_prepare.cache_clear()
     assert all(getattr(owner, name) is value for owner, name, value in originals)
 
 
@@ -357,10 +416,11 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     def selector(*args, deterministic=False, **kwargs):
         return select(*args, deterministic=deterministic, **kwargs)
 
+    def fused(*, rope_valid):
+        pytest.fail("layer initialization must not launch the operator")
+
     monkeypatch.setattr(provider, "_load_vendor_qsa", lambda: (selector, reader))
-    # Keep the provider matrix independent of optional extensions on the host.
-    fused = Mock() if fused_available else None
-    monkeypatch.setattr(provider, "_resolve_e5m2_prepare", lambda: fused)
+    _mock_flash_prepare(monkeypatch, provider, fused if fused_available else None)
     monkeypatch.setattr(provider, "reshape_and_cache_e5m2", writer)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
@@ -380,7 +440,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
             vllm_config=vllm_config,
         )
         layer.indexer = SimpleNamespace(
-            raw_key_cache=QSAKeyStateCache(prefix="raw", **side_cache_args),
+            raw_key_cache=QSAKeyStateCache(prefix="raw", cache_rope_positions=True, **side_cache_args),
             compressed_key_cache=QSACompressedKeyCache(
                 prefix="compressed", **side_cache_args,
             ),
